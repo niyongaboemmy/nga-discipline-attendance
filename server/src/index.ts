@@ -1,3 +1,4 @@
+import { createServer } from 'http';
 import { config } from './config.js';
 import { initDatabase } from './database.js';
 import { startRfidScheduler } from './modules/rfid/rfid.scheduler.js';
@@ -16,7 +17,10 @@ async function startServer() {
     await initDatabase();
     startRfidScheduler();
     startClockScheduler();
-    app.listen(config.port, () => {
+    // 64 KB of request headers (Node's default is 16 KB): Amashuri relays the user's own MIS
+    // token, and a super admin's token (permissions, years, schools inside) passes 16 KB with
+    // the shared cookies -> Node answered 431 and Home / the check-in button saw Tendo as offline.
+    createServer({ maxHeaderSize: 64 * 1024 }, app).listen(config.port, () => {
       console.log(`🚀 NGA Attendance Express server running on http://localhost:${config.port}`);
     });
     // Publish Tendo's feature catalog to the MIS usage analytics (non-fatal).
