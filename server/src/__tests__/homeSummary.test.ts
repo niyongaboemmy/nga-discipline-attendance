@@ -21,6 +21,7 @@ import * as integration from '../modules/integration/integration.routes.js';
 import { lensForClass } from '../modules/integration/homeSummary.service.js';
 import { schoolDateString, addDays } from '../shared/schoolTime.js';
 import { config } from '../config.js';
+import { setSchoolSetting } from '../tenancy/settings.js';
 
 const { __resetMisBearerCache } = misBearer;
 
@@ -738,7 +739,8 @@ describe('POST /api/integration/home-summary', () => {
       const res = await summary('mis-teacher');
       expect(item(res, 'O-07')).toMatchObject({
         id: 'attendance:O-07:SELF', tier: 'slipping', lens: 'SELF', count: 1, entities: [],
-        cta: { label: 'Clock in', href: `${APP}/staff/attendance`, external: true },
+        title: 'You have not checked in today',
+        cta: { label: 'Check in', href: `${APP}/staff/attendance`, external: true },
       });
       await db.run(`INSERT INTO staff_attendance (staff_id, staff_name, date, status) VALUES ('101', 'Teacher T', ?, 'present')`, TODAY);
       try {
@@ -753,6 +755,64 @@ describe('POST /api/integration/home-summary', () => {
       expect(item(await summary('mis-teacher', { date: addDays(TODAY, -1) }), 'O-07')).toBeUndefined();
       process.env.ACCESS_V2_MODE = 'enforce';
       expect(item(await summary('mis-teacher'), 'O-07')).toBeUndefined();
+    });
+
+    describe('with the check-in page turned on (zone drawn)', () => {
+      const clockToday = (token: string) =>
+        request(app).get('/api/integration/clock-today').set('Authorization', `Bearer ${token}`);
+      beforeEach(async () => {
+        await db.run(
+          `INSERT INTO attendance_zones (name, kind, center_lat, center_lng, radius_m, active, updated_at) VALUES ('Campus', 'circle', -1.95, 30.1, 150, 1, ?)`,
+          new Date().toISOString()
+        );
+        await setSchoolSetting(db, 1, 'STAFF_CLOCK_ENABLED', '1');
+      });
+      afterEach(async () => {
+        await db.run(`DELETE FROM attendance_zones`);
+        await db.run(`DELETE FROM staff_attendance WHERE staff_id = '101'`);
+        await setSchoolSetting(db, 1, 'STAFF_CLOCK_ENABLED', '0');
+        await setSchoolSetting(db, 1, 'STAFF_EARLY_LEAVE_BEFORE', '16:00');
+      });
+
+      it('O-07 links to the school check-in page', async () => {
+        expect(item(await summary('mis-teacher'), 'O-07')?.cta).toMatchObject({ label: 'Check in', href: expect.stringMatching(new RegExp(`^${APP}/c/[a-z0-9-]+$`)) });
+      });
+
+      it('O-08: checked in, the day has ended, no check-out -> remember to check out; checking out clears it', async () => {
+        await setSchoolSetting(db, 1, 'STAFF_EARLY_LEAVE_BEFORE', '00:00');
+        const inAt = new Date().toISOString();
+        await db.run(`INSERT INTO staff_attendance (staff_id, staff_name, date, status, clock_in) VALUES ('101', 'Teacher T', ?, 'present', ?)`, TODAY, inAt);
+        const o08 = item(await summary('mis-teacher'), 'O-08');
+        if (new Date().getHours() * 60 + new Date().getMinutes() >= 15) {
+          expect(o08).toMatchObject({ id: 'attendance:O-08:SELF', lens: 'SELF', title: 'Remember to check out', cta: { label: 'Check out', external: true } });
+        }
+        await db.run(`UPDATE staff_attendance SET clock_out = ? WHERE staff_id = '101'`, inAt);
+        expect(item(await summary('mis-teacher'), 'O-08')).toBeUndefined();
+        expect(item(await summary('mis-student'), 'O-08')).toBeUndefined();
+      });
+
+      it('clock-today: staff get their day and the check-in link; students get nothing', async () => {
+        const res = await clockToday('mis-teacher');
+        expect(res.status).toBe(200);
+        expect(res.body.data).toMatchObject({
+          eligible: true, open: true, next: 'check_in', today: null, streak: 0, reminders: false,
+          device: { registered: false, pending: false },
+          link: expect.stringMatching(new RegExp(`^${APP}/c/[a-z0-9-]+$`)),
+          school: { slug: expect.any(String), name: expect.any(String) },
+        });
+        expect(res.body.data.week.length).toBeGreaterThan(0);
+        expect((await clockToday('mis-student')).body.data).toEqual({ eligible: false });
+        expect((await clockToday('mis-stranger')).body.data).toEqual({ eligible: false });
+      });
+
+      it('clock-today: after a check-in the next step is check-out; without a zone the clock is closed', async () => {
+        await db.run(`INSERT INTO staff_attendance (staff_id, staff_name, date, status, clock_in) VALUES ('101', 'Teacher T', ?, 'present', ?)`, TODAY, new Date(Date.now() - 3 * 3600_000).toISOString());
+        const res = await clockToday('mis-teacher');
+        expect(res.body.data).toMatchObject({ next: 'check_out', today: { status: 'present' } });
+        expect(res.body.data.today.minutesAtSchool).toBeGreaterThanOrEqual(179);
+        await db.run(`DELETE FROM attendance_zones`);
+        expect((await clockToday('mis-teacher')).body.data).toMatchObject({ eligible: true, open: false });
+      });
     });
 
     it('A-01: role managers see accounts waiting for a role (legacy and enforce)', async () => {

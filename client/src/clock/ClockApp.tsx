@@ -10,6 +10,7 @@ import { detectLang, makeT, type Lang, type T } from './i18n';
 import {
   IconAddHome, IconCheck, IconChevron, IconClock, IconDeviceOff, IconHelp, IconKeyboard, IconMail, IconPhone, IconPhoneCheck, IconPin, IconPinOff, IconQr, IconRetry, IconShield, IconUser, IconWarn, IconWifi,
 } from './icons';
+import { intentStep, readIntent, reportToAmashuri, amashuriOrigin, withoutIntent, type ClockReport } from './amashuriIntent';
 
 /**
  * The staff clock page (/c/<school>): register this device once with Google, then
@@ -117,6 +118,8 @@ export function ClockApp() {
   const bootRef = useRef<Bootstrap | null>(null);
   /** this device registered as a computer: its location never improves, so no long GPS wait */
   const computerRef = useRef(false);
+  /** Opened from Amashuri's Check in / Check out button: what to do, once (amashuriIntent.ts). */
+  const intentRef = useRef(readIntent(window.location.search));
   const toastTimer = useRef<number | undefined>(undefined);
 
   const flash = useCallback((msg: string, error = false) => {
@@ -254,6 +257,19 @@ export function ClockApp() {
     },
     [slug]
   );
+
+  useEffect(() => {
+    if (!intentRef.current.intent && !intentRef.current.fromAmashuri) return;
+    window.history.replaceState(null, '', withoutIntent(window.location.pathname, window.location.search, window.location.hash));
+  }, []);
+
+  /** The Amashuri tab that opened this page hears about a saved tap, then this tab closes itself. */
+  const tellAmashuri = useCallback((report: ClockReport) => {
+    if (!intentRef.current.fromAmashuri) return;
+    if (reportToAmashuri(window.opener, amashuriOrigin(bootRef.current?.profileUrl), report)) {
+      window.setTimeout(() => window.close(), 2500);
+    }
+  }, []);
 
   const start = useCallback(async () => {
     if (!slug) {
@@ -464,6 +480,7 @@ export function ClockApp() {
       setMe((m) => (m ? { ...m, ...result.state } : m));
       adoptServerTime(result.state.serverNow);
       if ('vibrate' in navigator) navigator.vibrate?.(30);
+      tellAmashuri({ action: result.action, at: result.at, status: result.status });
       if (result.action === 'check_in') {
         setSuccess(result);
         setView('success');
@@ -511,6 +528,7 @@ export function ClockApp() {
       }
       setPhoneChoice(null);
       setGeoMode('ok');
+      tellAmashuri({ action: result.action, at: result.at, status: result.status });
       if (result.action === 'check_in' && day) {
         setSuccess({ ...result, state: day });
         setView('success');
@@ -522,6 +540,19 @@ export function ClockApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [slug, token, t]
   );
+
+  // Opened from Amashuri with a wish (check in / check out): act as soon as the day and a
+  // good location reading allow, exactly like a tap on the page's own button would.
+  useEffect(() => {
+    const want = intentRef.current.intent;
+    if (!want || view !== 'daily' || !me || busy || confirmOut) return;
+    const step = intentStep(want, me, geoMode === 'ok' && !offline);
+    if (step === 'wait') return;
+    intentRef.current = { ...intentRef.current, intent: null };
+    if (step === 'punch') void doPunch('in');
+    else if (step === 'confirm-out') setConfirmOut(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, me, geoMode, busy, offline, confirmOut]);
 
   /** Sign this device out: the server forgets it, so does the browser, and the page asks for Google again. */
   const signOutHere = async () => {

@@ -1,5 +1,8 @@
 import type { Database } from 'sqlite';
 import { loadPlanBook } from '../clock/workPlan.js';
+import { clockReady } from '../clock/clock.service.js';
+import { clockLink } from '../clock/clockToday.js';
+import { currentTenantOrNull } from '../../vendor/nga-tenancy/index.js';
 import { config } from '../../config.js';
 import { AuthenticatedRequest } from '../../middleware/auth.js';
 import { accessMode, accessScope, decideAny, requestSnapshot, studentTarget } from '../../access/policy.js';
@@ -1172,18 +1175,41 @@ async function recentMajorIncidents(ctx: Ctx): Promise<AttentionItem[]> {
 // SELF (staff): O-07 · ADMIN: A-01
 // ---------------------------------------------------------------------------
 
-/** O-07: the viewer clocks in as staff and has not today (POST /staff/clock-in). */
+/** The viewer's own rule and record today, read once for O-07 and O-08 (the read cap counts). */
+const ownDays = new WeakMap<Ctx, Promise<{ rule: ReturnType<Awaited<ReturnType<typeof loadPlanBook>>['dayFor']>; row: { clock_in: string | null; clock_out: string | null } | undefined }>>();
+function ownDay(ctx: Ctx) {
+  let day = ownDays.get(ctx);
+  if (!day) {
+    day = (async () => ({
+      rule: (await loadPlanBook(ctx.db, ctx.userId)).dayFor(ctx.userId, ctx.today),
+      row: await ctx.db.get<{ clock_in: string | null; clock_out: string | null }>(
+        'SELECT clock_in, clock_out FROM staff_attendance WHERE staff_id = ? AND date = ?',
+        ctx.userId, ctx.today
+      ),
+    }))();
+    ownDays.set(ctx, day);
+  }
+  return day;
+}
+
+/**
+ * Where staff check in: the school's check-in page (/c/<school>) once the school
+ * has turned it on (drawn a zone), else the old desktop clock-in page.
+ */
+async function checkInHref(ctx: Ctx): Promise<{ href: string; page: boolean }> {
+  const slug = currentTenantOrNull()?.slug;
+  if (slug && (await clockReady(ctx.db).catch(() => false))) return { href: clockLink(slug), page: true };
+  return { href: appHref('/staff/attendance'), page: false };
+}
+
+/** O-07: the viewer checks in as staff and has not today. */
 async function ownClockInMissing(ctx: Ctx): Promise<AttentionItem[]> {
   if (ctx.date !== ctx.today || ctx.nowMin < timeToMinutes(HOMEROOM_START_TIME())) return [];
   if (!(await holds(ctx, ['STAFF_ATTENDANCE_CLOCK']))) return [];
   if (!(await ctx.schoolDay())) return [];
   // Their own week may make today a day off, or start later than the school does.
-  const rule = (await loadPlanBook(ctx.db, ctx.userId)).dayFor(ctx.userId, ctx.today);
+  const { rule, row } = await ownDay(ctx);
   if (rule.own && (!rule.works || (rule.lateAfter != null && ctx.nowMin < rule.lateAfter))) return [];
-  const row = await ctx.db.get(
-    'SELECT 1 AS n FROM staff_attendance WHERE staff_id = ? AND date = ?',
-    ctx.userId, ctx.today
-  );
   if (row) return [];
   return [{
     id: 'attendance:O-07:SELF',
@@ -1194,11 +1220,39 @@ async function ownClockInMissing(ctx: Ctx): Promise<AttentionItem[]> {
     via: [],
     depth: 'write',
     count: 1,
-    title: 'You have not clocked in today',
+    title: 'You have not checked in today',
     entities: [],
-    why: 'Your day is recorded as absent until you clock in, and a late clock-in is flagged.',
-    cta: { label: 'Clock in', href: appHref('/staff/attendance'), external: true },
+    why: 'Your day is recorded as absent until you check in, and a late check-in is flagged.',
+    cta: { label: 'Check in', href: (await checkInHref(ctx)).href, external: true },
     waiting_since: schoolLocalToIso(ctx.today, HOMEROOM_START_TIME()),
+  }];
+}
+
+/** Minutes after the end of their day before a still-open day asks for a check-out. */
+const CHECKOUT_GRACE_MIN = 15;
+
+/** O-08: the viewer checked in today, their day has ended, and they have not checked out. */
+async function ownCheckOutMissing(ctx: Ctx): Promise<AttentionItem[]> {
+  if (ctx.date !== ctx.today) return [];
+  if (!(await holds(ctx, ['STAFF_ATTENDANCE_CLOCK']))) return [];
+  const { rule, row } = await ownDay(ctx);
+  if (rule.earlyBefore == null || ctx.nowMin < rule.earlyBefore + CHECKOUT_GRACE_MIN) return [];
+  if (!row?.clock_in || row.clock_out) return [];
+  const { href, page } = await checkInHref(ctx);
+  return [{
+    id: 'attendance:O-08:SELF',
+    source: 'attendance',
+    kind: 'O-08',
+    tier: 'slipping',
+    lens: 'SELF',
+    via: [],
+    depth: 'write',
+    count: 1,
+    title: 'Remember to check out',
+    entities: [],
+    why: `Your day ended at ${rule.end}. Check out before you leave, so today's hours count.`,
+    cta: { label: page ? 'Check out' : 'Clock out', href, external: true },
+    waiting_since: schoolLocalToIso(ctx.today, rule.end ?? HOMEROOM_START_TIME()),
   }];
 }
 
@@ -1320,7 +1374,7 @@ export async function buildHomeSummary(
   };
 
   const marked = await safely('lessons', () => evaluateLessons(ctx), [] as MarkedLesson[]);
-  const [teaching, learner, c01, c02, c03, c04, c05, d01, d02, d03, o06, o07, a01, present, updates] = await Promise.all([
+  const [teaching, learner, c01, c02, c03, c04, c05, d01, d02, d03, o06, o07, o08, a01, present, updates] = await Promise.all([
     safely('teaching', () => teachingSignals(ctx, marked), { items: [], tiles: [] }),
     safely('learner', () => learnerSignals(ctx), { items: [], tiles: [] }),
     safely('C-01', () => homeroomMissing(ctx), []),
@@ -1333,6 +1387,7 @@ export async function buildHomeSummary(
     safely('D-03', () => recentMajorIncidents(ctx), []),
     safely('O-06', () => staffLateToday(ctx), []),
     safely('O-07', () => ownClockInMissing(ctx), []),
+    safely('O-08', () => ownCheckOutMissing(ctx), []),
     safely('A-01', () => accountsAwaitingRole(ctx), []),
     safely('present-today', () => presentTodayTile(ctx), null),
     safely('updates', () => recentUpdates(ctx), []),
@@ -1340,7 +1395,7 @@ export async function buildHomeSummary(
 
   const items = [
     ...teaching.items, ...c01, ...c02, ...c03, ...c04, ...c05, ...d01, ...d02, ...d03,
-    ...learner.items, ...o06, ...o07, ...a01,
+    ...learner.items, ...o06, ...o07, ...o08, ...a01,
   ];
   // Last line of defence: a summary-depth item never names anyone.
   for (const item of items) if (item.depth === 'summary') item.entities = [];
