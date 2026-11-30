@@ -6,9 +6,10 @@ import { addDays, schoolDateString } from '../../shared/schoolTime.js';
 import { buildHomeSummary, emptyHomeSummary, LensHint, LessonHint } from './homeSummary.service.js';
 import { getClassSectionReport } from '../reporting/attendanceReport.service.js';
 import { resolveAcademicPeriod } from '../../utils/academicPeriod.js';
-import { accessScope, allowedStudents, shadowListLeak } from '../../access/policy.js';
+import { accessMode, accessScope, allowedStudents, decideAny, requestSnapshot, shadowListLeak } from '../../access/policy.js';
+import { buildClockToday } from '../clock/clockToday.js';
 import { mcpCall, mcpTools } from './mcp.js';
-import { scopedKey } from '../../tenancy/index.js';
+import { currentTenant, scopedKey } from '../../tenancy/index.js';
 
 /**
  * Server-to-server endpoints for the NGA Central MIS, authenticated with the
@@ -157,6 +158,28 @@ async function homeSummary(req: any, res: Response) {
 
 router.post('/home-summary', homeSummary);
 router.get('/home-summary', homeSummary);
+
+// GET /api/integration/clock-today -- this person's staff check-in today, for the
+// Amashuri top-bar button and Home card. Read-only; the tap happens on /c/<school>.
+// Staff only: the same key the check-in itself needs (STAFF_ATTENDANCE_CLOCK);
+// anyone else (students, parents) gets { eligible: false } and sees nothing.
+router.get('/clock-today', async (req: any, res: Response) => {
+  const r = req as IntegrationRequest;
+  if (r.homeProvisioned === false || !r.user) return res.json({ success: true, data: { eligible: false } });
+  try {
+    const allowed = accessMode() === 'enforce'
+      ? decideAny(await requestSnapshot(r), ['STAFF_ATTENDANCE_CLOCK']).allowed
+      : r.user.permissions.has('STAFF_ATTENDANCE_CLOCK');
+    if (!allowed) return res.json({ success: true, data: { eligible: false } });
+    const tenant = currentTenant();
+    const data = await buildClockToday(getDb(), String(r.user.id), { name: tenant.name, slug: tenant.slug });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ success: true, data });
+  } catch (error) {
+    console.error('Error building clock-today:', (error as Error).message);
+    return res.status(500).json({ success: false, message: 'Could not read your check-in.' });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // GET /api/integration/attendance/class/:classId/term?academic_term_id=

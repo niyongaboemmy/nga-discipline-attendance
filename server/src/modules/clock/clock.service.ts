@@ -414,22 +414,32 @@ export interface StaffDayRow {
 
 export type NextAction = 'check_in' | 'check_out' | 'done' | 'closed';
 
+/** The device's owner's day (the check-in page's state). */
 export async function personState(db: Database, device: DeviceRow) {
+  return personStateFor(db, device.user_id);
+}
+
+/**
+ * One person's check-in day: what they can do next, their own hours, the week.
+ * The same answer the check-in page shows; Amashuri reads it through
+ * GET /api/integration/clock-today (no device needed to read, only to tap).
+ */
+export async function personStateFor(db: Database, userId: string) {
   const now = new Date(clockNow());
   const today = schoolDateString(now);
   const minutes = schoolMinutesOfDay(now);
   const rules = clockRules();
-  const row = await db.get<StaffDayRow>(`SELECT * FROM staff_attendance WHERE staff_id = ? AND date = ?`, device.user_id, today);
+  const row = await db.get<StaffDayRow>(`SELECT * FROM staff_attendance WHERE staff_id = ? AND date = ?`, userId, today);
   // The person's own week (workPlan.ts) or the school's rules.
-  const book = await loadPlanBook(db, device.user_id);
-  const rule = book.dayFor(device.user_id, today);
+  const book = await loadPlanBook(db, userId);
+  const rule = book.dayFor(userId, today);
   const opens = opensFor(rules.opens, rule);
   const minShift = minShiftFor(rules.minShiftMinutes, rule);
   const weekStart = weekStartFor(today);
-  const weekDates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(weekStart, i)).filter((d) => book.dayFor(device.user_id, d).works);
+  const weekDates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(weekStart, i)).filter((d) => book.dayFor(userId, d).works);
   const weekRows = await db.all<StaffDayRow[]>(
     `SELECT * FROM staff_attendance WHERE staff_id = ? AND date >= ? AND date <= ?`,
-    device.user_id, weekStart, addDays(weekStart, 6)
+    userId, weekStart, addDays(weekStart, 6)
   );
   const byDate = new Map(weekRows.map((r) => [r.date, r]));
   const schoolDay = rule.works && !(await isHoliday(db, today));
@@ -452,19 +462,19 @@ export async function personState(db: Database, device: DeviceRow) {
   let nextDay: { date: string; start: string | null } | null = null;
   for (let i = 1; i <= 14 && !nextDay; i++) {
     const d = addDays(today, i);
-    const r = book.dayFor(device.user_id, d);
+    const r = book.dayFor(userId, d);
     if (r.works && !(await isHoliday(db, d))) nextDay = { date: d, start: r.start };
   }
   // A recent day left without a check-out that the person has not explained yet.
   const missed = await db.get<StaffDayRow & { out_claim: string | null }>(
     `SELECT * FROM staff_attendance WHERE staff_id = ? AND date < ? AND date >= ? AND clock_in IS NOT NULL AND clock_out IS NULL
         AND out_claim IS NULL AND COALESCE(review_state,'') <> 'invalid' ORDER BY date DESC LIMIT 1`,
-    device.user_id, today, addDays(today, -14)
+    userId, today, addDays(today, -14)
   );
   return {
     missedOut: missed ? { date: missed.date, checkIn: label(missed.clock_in) } : null,
     /** this person's working week as it stands today: keys '0'..'6' (0 = Sunday) */
-    myWeek: { own: book.hasOwn(device.user_id, today), days: book.weekFor(device.user_id, today) },
+    myWeek: { own: book.hasOwn(userId, today), days: book.weekFor(userId, today) },
     /** today is not a working day for this person (their week, or the school is closed) */
     dayOff: !schoolDay,
     /** check-in on a day off is closed by the school */
@@ -490,7 +500,7 @@ export async function personState(db: Database, device: DeviceRow) {
       : null,
     week: weekDates.map((d) => {
       const r = byDate.get(d);
-      const plan = book.dayFor(device.user_id, d);
+      const plan = book.dayFor(userId, d);
       return {
         date: d,
         isToday: d === today,
@@ -789,6 +799,24 @@ export async function personCalendar(db: Database, device: DeviceRow, monthRaw: 
   const to = addDays(`${addDays(from, 32).slice(0, 7)}-01`, -1);
   const { days, summary } = await personDays(db, device.user_id, from, to);
   return { month, today, min: lo, max: hi, days, summary };
+}
+
+/**
+ * Working days in a row checked in on time, newest first (today counts once
+ * checked in on time). Days off, closed days and not-yet-arrived today are
+ * skipped; a late or missed day ends the run. Looks back at most `maxDays`.
+ */
+export async function onTimeStreak(db: Database, userId: string, maxDays = 60): Promise<number> {
+  const today = schoolDateString(new Date(clockNow()));
+  const { days } = await personDays(db, userId, addDays(today, -maxDays), today);
+  let streak = 0;
+  for (let i = days.length - 1; i >= 0; i--) {
+    const k = days[i].kind;
+    if (k === 'on_time') streak += 1;
+    else if (k === 'off' || k === 'closed' || k === 'today' || k === 'planned') continue;
+    else break;
+  }
+  return streak;
 }
 
 /** The signed-in person's own week (Monday to Sunday) and month so far, for their Tendo home card. */
