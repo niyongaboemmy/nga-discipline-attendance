@@ -843,18 +843,34 @@ const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** The person says when they left on a day they forgot to check out. The office confirms it. */
 export async function claimCheckout(db: Database, device: DeviceRow, body: { date?: unknown; time?: unknown }, ctx: { ip: string | null; userAgent: string | null }): Promise<void> {
+  await claimCheckoutFor(db, device.user_id, device.id, body, ctx);
+}
+
+/**
+ * The same claim for a person (Amashuri's "Did you forget to check out?", no device
+ * needed): `allowToday` also accepts today once the time has passed (asked 5 h after
+ * the end of their day). The office still confirms it; nothing else changes.
+ */
+export async function claimCheckoutFor(
+  db: Database, userId: string, deviceId: number | null, body: { date?: unknown; time?: unknown },
+  ctx: { ip: string | null; userAgent: string | null }, opts: { allowToday?: boolean } = {}
+): Promise<{ date: string; time: string }> {
   const date = String(body.date ?? '');
   const time = String(body.time ?? '');
-  const today = schoolDateString(new Date(clockNow()));
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date >= today || date < addDays(today, -14)) throw new ClockError(400, 'INVALID', 'That day can no longer be changed here. Ask the office.');
+  const now = new Date(clockNow());
+  const today = schoolDateString(now);
+  const tooLate = opts.allowToday ? date > today : date >= today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || tooLate || date < addDays(today, -14)) throw new ClockError(400, 'INVALID', 'That day can no longer be changed here. Ask the office.');
   if (!HHMM.test(time)) throw new ClockError(400, 'INVALID', 'Enter the time like 16:30.');
-  const row = await db.get<StaffDayRow>(`SELECT * FROM staff_attendance WHERE staff_id = ? AND date = ?`, device.user_id, date);
+  if (date === today && timeToMinutes(time) > schoolMinutesOfDay(now)) throw new ClockError(400, 'INVALID', 'That time has not come yet.');
+  const row = await db.get<StaffDayRow>(`SELECT * FROM staff_attendance WHERE staff_id = ? AND date = ?`, userId, date);
   if (!row || !row.clock_in) throw new ClockError(404, 'NOT_FOUND', 'There is no check-in on that day.');
   if (row.clock_out) throw new ClockError(409, 'ALREADY_DONE', 'That day already has a check-out.');
   const inLabel = safeClockLabel(row.clock_in);
   if (inLabel && timeToMinutes(time) <= timeToMinutes(inLabel)) throw new ClockError(400, 'INVALID', `You checked in at ${inLabel}. Enter a later time.`);
-  await db.run(`UPDATE staff_attendance SET out_claim = ?, out_claim_at = ? WHERE id = ? AND clock_out IS NULL`, time, new Date(clockNow()).toISOString(), row.id);
-  await logEvent(db, { kind: 'out_claim', reason: `${date} ${time}`, userId: device.user_id, deviceId: device.id, ip: ctx.ip, userAgent: ctx.userAgent });
+  await db.run(`UPDATE staff_attendance SET out_claim = ?, out_claim_at = ? WHERE id = ? AND clock_out IS NULL`, time, now.toISOString(), row.id);
+  await logEvent(db, { kind: 'out_claim', reason: `${date} ${time}`, userId, deviceId, ip: ctx.ip, userAgent: ctx.userAgent });
+  return { date, time };
 }
 
 /**

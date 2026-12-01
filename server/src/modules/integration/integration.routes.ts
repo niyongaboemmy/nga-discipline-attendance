@@ -8,6 +8,7 @@ import { getClassSectionReport } from '../reporting/attendanceReport.service.js'
 import { resolveAcademicPeriod } from '../../utils/academicPeriod.js';
 import { accessMode, accessScope, allowedStudents, decideAny, requestSnapshot, shadowListLeak } from '../../access/policy.js';
 import { buildClockToday } from '../clock/clockToday.js';
+import { ClockError, claimCheckoutFor } from '../clock/clock.service.js';
 import { mcpCall, mcpTools } from './mcp.js';
 import { currentTenant, scopedKey } from '../../tenancy/index.js';
 
@@ -190,6 +191,27 @@ router.get('/clock-today', async (req: any, res: Response) => {
 // per-day marks. Callers need REPORTS_VIEW or ATTENDANCE_VIEW_ALL; under
 // access v2 enforce, rows are filtered to the students they may see.
 // ---------------------------------------------------------------------------
+// POST /api/integration/clock-missed-checkout { date, time } -- "I forgot to check out,
+// I left at 16:30", sent from Amashuri (asked 5 h after the end of the person's day).
+// Stored as a claim the office confirms, exactly like the check-in page's own claim.
+router.post('/clock-missed-checkout', async (req: any, res: Response) => {
+  const r = req as IntegrationRequest;
+  if (r.homeProvisioned === false || !r.user) return res.status(403).json({ success: false, code: 'NOT_STAFF', message: 'Staff check-in is not open to you.' });
+  try {
+    const allowed = accessMode() === 'enforce'
+      ? decideAny(await requestSnapshot(r), ['STAFF_ATTENDANCE_CLOCK']).allowed
+      : r.user.permissions.has('STAFF_ATTENDANCE_CLOCK');
+    if (!allowed) return res.status(403).json({ success: false, code: 'NOT_STAFF', message: 'Staff check-in is not open to you.' });
+    const ip = (req.ip || '').replace(/^::ffff:/, '') || null;
+    const done = await claimCheckoutFor(getDb(), String(r.user.id), null, req.body ?? {}, { ip, userAgent: req.get('user-agent') || null }, { allowToday: true });
+    return res.json({ success: true, data: done });
+  } catch (error) {
+    if (error instanceof ClockError) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    console.error('Error saving missed check-out:', (error as Error).message);
+    return res.status(500).json({ success: false, message: 'Could not send your check-out time.' });
+  }
+});
+
 router.get('/attendance/class/:classId/term', async (req: any, res: Response) => {
   const r = req as IntegrationRequest;
   if (r.homeProvisioned === false || !r.user) {
