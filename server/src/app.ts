@@ -44,9 +44,19 @@ app.set('trust proxy', 'loopback');
 // Every user-token MIS call names this request's school (tenancy/misTenantFetch.ts).
 installMisTenantFetch();
 
-app.use(cors({
-  origin: config.corsOrigins,
-  credentials: true,
+// Amashuri (the MIS frontend) reads and acts on the signed-in person's own check-in
+// straight from the browser with its bearer token (GET /api/integration/clock-today,
+// POST /api/integration/clock-missed-checkout): only those paths accept its origin.
+const misOrigin = (() => {
+  try {
+    return new URL(config.ngaMisFrontendUrl).origin;
+  } catch {
+    return null;
+  }
+})();
+app.use(cors((req, cb) => {
+  const clockPath = /^\/api\/integration\/clock-/.test(req.path || '');
+  cb(null, { origin: clockPath && misOrigin ? [...config.corsOrigins, misOrigin] : config.corsOrigins, credentials: true });
 }));
 
 // Usage analytics relay -- before the global JSON parser: it has its own

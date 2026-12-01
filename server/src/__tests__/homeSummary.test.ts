@@ -21,7 +21,7 @@ import * as integration from '../modules/integration/integration.routes.js';
 import { lensForClass } from '../modules/integration/homeSummary.service.js';
 import { schoolDateString, addDays } from '../shared/schoolTime.js';
 import { config } from '../config.js';
-import { setSchoolSetting } from '../tenancy/settings.js';
+import { schoolTimezone, setSchoolSetting } from '../tenancy/settings.js';
 
 const { __resetMisBearerCache } = misBearer;
 
@@ -803,6 +803,38 @@ describe('POST /api/integration/home-summary', () => {
         expect(res.body.data.week.length).toBeGreaterThan(0);
         expect((await clockToday('mis-student')).body.data).toEqual({ eligible: false });
         expect((await clockToday('mis-stranger')).body.data).toEqual({ eligible: false });
+      });
+
+      it('clock-today gives exact check-in time and a sent check-out claim; missed check-out from Amashuri', async () => {
+        const inAt = new Date(Date.now() - 2 * 3600_000);
+        await db.run(`INSERT INTO staff_attendance (staff_id, staff_name, date, status, clock_in) VALUES ('101', 'Teacher T', ?, 'present', ?)`, TODAY, inAt.toISOString());
+        const before = await clockToday('mis-teacher');
+        expect(before.body.data.today).toMatchObject({ checkInAt: inAt.toISOString(), outClaim: null });
+        expect(typeof before.body.data.ownHours).toBe('boolean');
+
+        const hhmm = (d: Date) => new Intl.DateTimeFormat('en-GB', { timeZone: schoolTimezone(), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+        const send = (token: string, body: object) => request(app).post('/api/integration/clock-missed-checkout').set('Authorization', `Bearer ${token}`).send(body);
+        // A time that has not come yet is refused; so is anyone not staff.
+        const future = await send('mis-teacher', { date: TODAY, time: '23:59' });
+        if (hhmm(new Date()) < '23:59') expect(future.status).toBe(400);
+        expect((await send('mis-student', { date: TODAY, time: '00:01' })).status).toBe(403);
+
+        const left = hhmm(new Date(Date.now() - 3600_000));
+        if (left > hhmm(inAt)) {
+          const ok = await send('mis-teacher', { date: TODAY, time: left });
+          expect(ok.status).toBe(200);
+          expect(ok.body.data).toEqual({ date: TODAY, time: left });
+          expect((await clockToday('mis-teacher')).body.data.today.outClaim).toBe(left);
+        }
+      });
+
+      it('CORS: Amashuri may call the check-in endpoints, nothing else', async () => {
+        const mis = new URL(config.ngaMisFrontendUrl).origin;
+        const pre = (path: string) => request(app).options(path).set('Origin', mis).set('Access-Control-Request-Method', 'GET').set('Access-Control-Request-Headers', 'authorization');
+        expect((await pre('/api/integration/clock-today')).headers['access-control-allow-origin']).toBe(mis);
+        expect((await pre('/api/integration/clock-missed-checkout')).headers['access-control-allow-origin']).toBe(mis);
+        expect((await pre('/api/integration/home-summary')).headers['access-control-allow-origin']).toBeUndefined();
+        expect((await pre('/api/staff/clock/overview')).headers['access-control-allow-origin']).toBeUndefined();
       });
 
       it('clock-today: after a check-in the next step is check-out; without a zone the clock is closed', async () => {
