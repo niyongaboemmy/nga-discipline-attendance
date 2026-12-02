@@ -972,9 +972,16 @@ describe('POST /api/integration/home-summary', () => {
       const lower = await request(app).post('/api/integration/home-summary').set('Authorization', 'bearer mis-student').send({});
       expect(checked(lower).status).toBe(200);
       mis.calls = [];
-      const huge = await summary('x'.repeat(5000));
-      expect(huge.status).toBe(401);
+      const huge = await summary('x'.repeat(40_000));
+      // refused unseen: by this check (401) or, past Node's header limit, by Node (431)
+      expect([401, 431]).toContain(huge.status);
       expect(mis.calls).toEqual([]);
+    });
+
+    it("verifies a long token (a super admin's is ~8 KB) instead of refusing it unseen", async () => {
+      mis.calls = [];
+      await summary('y'.repeat(9000));
+      expect(mis.calls.some((u) => u.includes('/auth/verify'))).toBe(true);
     });
 
     it('keeps the cache bounded without dropping recent verifications', async () => {
