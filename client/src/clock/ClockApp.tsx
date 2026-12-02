@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clockApi, ClockApiError, OfflineError, type Bootstrap, type DayState, type Me, type PunchResult, type RegisterPreview, type Registered } from './api';
-import { askPersistentStorage, deviceInfo, ensureKeys, forgetDevice, installUuid, isTabletDevice, loadDevice, ngaDeviceId, saveToken, signMessage, supportsDeviceKeys } from './device';
+import { askPersistentStorage, deviceInfo, ensureKeys, forgetDevice, installUuid, isComputerDevice, isTabletDevice, loadDevice, ngaDeviceId, saveToken, signMessage, supportsDeviceKeys } from './device';
 import { appleBrowser, formatDistance, GeoError, permissionState, reloadToAskAgain, sampleLocation, weakButPlausible, zoneHint, type Fix, type GeoErrorKind, type ZoneHint } from './geo';
 import { renderGoogleButton } from './google';
 import { PhoneTap } from './PhoneTap';
@@ -222,7 +222,8 @@ export function ClockApp() {
   const enterDaily = useCallback(
     async (m: Me) => {
       setMe(m);
-      computerRef.current = m.device.formFactor === 'desktop';
+      // A device registered before computers were recognised says "phone": trust this browser too.
+      computerRef.current = m.device.formFactor === 'desktop' || isComputerDevice();
       adoptServerTime(m.serverNow);
       if (m.device.status === 'pending') return setView('pending');
       if (!m.open) {
@@ -595,12 +596,12 @@ export function ClockApp() {
   // ---------------------------------------------------------------- render
   // "Use my phone": a computer has no GPS; a phone whose reading fails can lend another phone's.
   const canTap = !!me && (me.next === 'check_in' || (me.next === 'check_out' && !me.checkoutOpensAt));
-  const computer = me?.device.formFactor === 'desktop';
+  const computer = me?.device.formFactor === 'desktop' || (!!me && isComputerDevice());
   const pushCfg = boot?.pushKey && !computer ? { key: boot.pushKey, minutes: boot.rules.remindMinutes ?? 15 } : null;
-  const struggling = geoMode === 'vague' || geoMode === 'failed' || geoMode === 'outside';
   // "Use my phone" is for computers only (they have no GPS). A phone never shows it.
   const offerPhone = canTap && !busy && !offline && computer;
-  const phoneOpen = offerPhone && (phoneChoice ?? (computer && struggling));
+  // A computer has no GPS: the phone QR opens at once (the person can hide it and try the location anyway).
+  const phoneOpen = offerPhone && (phoneChoice ?? computer);
   const shared = { t, deviceWord, tablet };
   const school = boot?.school.name ?? '';
   const initials = schoolInitials(school);

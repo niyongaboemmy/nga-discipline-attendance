@@ -253,8 +253,8 @@ const en = {
   missedTooEarly: 'Enter a time after {time}.',
   missedSent: 'Sent. Your school will confirm the time.',
   loading: 'Loading',
-  usePhone: 'Use my phone',
-  usePhoneHint: 'Computers have no GPS: scan with your phone',
+  usePhone: 'Check in with my phone',
+  usePhoneHint: 'A computer has no GPS: scan the QR code and your phone checks your location',
   scanToIn: 'Scan to check in',
   scanToOut: 'Scan to check out',
   anyPhone: 'Any phone camera. No app, no sign-in.',
@@ -442,8 +442,8 @@ const rw: Partial<Record<Key, string>> = {
 };
 
 const fr: Partial<Record<Key, string>> = {
-  usePhone: 'Utiliser mon téléphone',
-  usePhoneHint: 'Un ordinateur n’a pas de GPS : scannez avec votre téléphone',
+  usePhone: 'Pointer avec mon téléphone',
+  usePhoneHint: 'Un ordinateur n’a pas de GPS : scannez le code QR, votre téléphone vérifie votre position',
   scanToIn: 'Scannez pour pointer l’arrivée',
   scanToOut: 'Scannez pour pointer le départ',
   anyPhone: 'N’importe quel appareil photo. Sans appli, sans connexion.',
