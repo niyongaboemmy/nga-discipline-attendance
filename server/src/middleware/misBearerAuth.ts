@@ -38,7 +38,10 @@ const VERIFY_TTL_MS = 60_000;
 /** Verified tokens kept at most (env override is for tests). */
 const MAX_CACHE = Number(process.env.MIS_VERIFY_CACHE_MAX) || 2000;
 /** Longer than any real MIS JWT; anything bigger is refused without asking MIS. */
-const MAX_TOKEN_LENGTH = 4096;
+// MIS session tokens carry the person's permissions and schools: a super admin's is
+// ~8 KB and grows with every capability. 4096 refused them (Home "apps offline", the
+// check-in card could not read the day). 32 KB is still far below the 64 KB header limit.
+const MAX_TOKEN_LENGTH = 32 * 1024;
 
 interface Verified {
   misUserId: number;
