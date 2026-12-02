@@ -106,19 +106,46 @@ export function supportsDeviceKeys(): boolean {
 // What this device is (labels for the school; never used as identity)
 // ---------------------------------------------------------------------------
 
+export type FormFactor = 'phone' | 'tablet' | 'desktop';
+
 export interface DeviceInfo {
   browser: string;
   os: string;
   model: string;
-  formFactor: 'phone' | 'tablet';
+  formFactor: FormFactor;
+}
+
+/**
+ * Phone, tablet or computer, from what the browser says (pure, tested). A computer
+ * (Windows, macOS without touch, desktop Linux, ChromeOS) has no GPS: the page then
+ * offers "Check in with my phone" (QR) instead of a long, useless location wait.
+ * Touch-screen Windows laptops are computers too; an iPad that says "Macintosh" is not.
+ */
+export function classifyFormFactor(d: { ua: string; maxTouchPoints: number; screenShort: number }): FormFactor {
+  const { ua, maxTouchPoints, screenShort } = d;
+  const iPadAsMac = /Macintosh/.test(ua) && maxTouchPoints > 1;
+  if (/iPad/.test(ua) || iPadAsMac) return 'tablet';
+  if (/iPhone|iPod/.test(ua)) return 'phone';
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'phone' : 'tablet';
+  if (/Windows NT|Macintosh|Mac OS X|CrOS|X11|Linux x86_64|Linux i686/.test(ua)) return 'desktop';
+  return maxTouchPoints > 0 && screenShort >= 600 ? 'tablet' : 'phone';
+}
+
+export function currentFormFactor(): FormFactor {
+  return classifyFormFactor({
+    ua: navigator.userAgent,
+    maxTouchPoints: navigator.maxTouchPoints || 0,
+    screenShort: Math.min(window.screen.width, window.screen.height),
+  });
 }
 
 export function isTabletDevice(): boolean {
-  const ua = navigator.userAgent;
-  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return true;
-  if (/Android/.test(ua) && !/Mobile/.test(ua)) return true;
-  const short = Math.min(window.screen.width, window.screen.height);
-  return navigator.maxTouchPoints > 0 && short >= 600;
+  return currentFormFactor() === 'tablet';
+}
+
+/** This browser runs on a computer (no GPS). */
+export function isComputerDevice(): boolean {
+  return currentFormFactor() === 'desktop';
 }
 
 export async function deviceInfo(): Promise<DeviceInfo> {
@@ -141,7 +168,7 @@ export async function deviceInfo(): Promise<DeviceInfo> {
     const m = ua.match(/Android [\d.]+; ([^;)]+?)(?: Build|\))/);
     if (m && m[1] !== 'K') model = m[1].trim();
   }
-  return { browser, os, model: model || os, formFactor: isTabletDevice() ? 'tablet' : 'phone' };
+  return { browser, os, model: model || os, formFactor: currentFormFactor() };
 }
 
 /** The shared Amashuri device id cookie (analytics + device blocks), when present. */
