@@ -11,6 +11,7 @@ import { addPairReading, pairingExists } from './pairing.js';
 import { polygonFromZone } from './geofence.js';
 import { createPhoneTap, previewPhoneTap, readPhoneTap, submitPhoneTap } from './phoneTap.js';
 import { createHandoff, HANDOFF_RE, takeHandoff } from './handoff.js';
+import { answerRequest, pendingFor, reportLocationState } from './locationRequests.js';
 import { hasSubscription, parseSubscription, removeSubscription, saveSubscription, sendTest, vapidKeys } from './reminders.js';
 import {
   challengeFor,
@@ -484,6 +485,46 @@ router.post('/missed-checkout', async (req: Request, res: Response) => {
     if (limited(`mc:${tenant.tid}:${device.id}`, 10, 600_000)) throw new ClockError(429, 'RATE_LIMITED', 'Too many tries. Wait a little.');
     await claimCheckout(db, device, req.body ?? {}, { ip: ipOf(req), userAgent: req.get('User-Agent') || null });
     return res.json({ success: true, data: { ...(await personState(db, device)) } });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** The page says whether location works on this device (on / blocked / off / unavailable). */
+router.post('/location-state', async (req: Request, res: Response) => {
+  const tenant: TenantCtx = (req as any).clockTenant;
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    if (limited(`ls:${tenant.tid}:${device.id}`, 30, 600_000)) return res.json({ success: true });
+    await reportLocationState(db, device, req.body?.state);
+    return res.json({ success: true });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** A location request from the office waiting for this person ("Ask for location"). */
+router.get('/location-request', async (req: Request, res: Response) => {
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    return res.json({ success: true, data: await pendingFor(db, device.user_id) });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** The person answers: share their location once, or not now. */
+router.post('/location-request/:id', async (req: Request, res: Response) => {
+  const tenant: TenantCtx = (req as any).clockTenant;
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    if (limited(`lr:${tenant.tid}:${device.id}`, 10, 600_000)) throw new ClockError(429, 'RATE_LIMITED', 'Too many tries. Wait a little.');
+    const r = await answerRequest(db, device, Number(req.params.id), req.body ?? {});
+    await logEvent(db, { kind: r.status === 'shared' ? 'location_shared' : 'location_declined', reason: `request ${r.id}`, userId: device.user_id, deviceId: device.id, ip: ipOf(req), userAgent: req.get('User-Agent') || null });
+    return res.json({ success: true, data: r });
   } catch (err) {
     return send(res, err);
   }

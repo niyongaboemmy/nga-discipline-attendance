@@ -161,6 +161,9 @@ export interface PhoneTapStatus {
   dayState: DayState | null;
 }
 
+/** "Ask for location": the school office asks where you are, once. */
+export interface LocationAsk { id: number; status: string; reason: string; requestedBy: string | null; createdAt: string; expiresAt: string }
+
 export const clockApi = {
   bootstrap: (slug: string) => call<Bootstrap>(slug, '/bootstrap'),
   register: (slug: string, payload: Record<string, unknown>) => call<RegisterPreview | Registered>(slug, '/register', { method: 'POST', body: JSON.stringify(payload) }),
@@ -172,6 +175,13 @@ export const clockApi = {
   claimHandoff: (slug: string, payload: Record<string, unknown>) => call<Registered>(slug, '/handoff/claim', { method: 'POST', body: JSON.stringify(payload) }),
   /** Sign this device out: the page asks for Google sign-in again. */
   signOut: (slug: string, token: string) => call<{ signedOut: boolean }>(slug, '/signout', { method: 'POST', token, body: '{}' }),
+  /** whether location works on this device: on / blocked / off / unavailable */
+  locationState: (slug: string, token: string, state: 'on' | 'blocked' | 'off' | 'unavailable') =>
+    call<unknown>(slug, '/location-state', { method: 'POST', token, body: JSON.stringify({ state }) }),
+  /** the office asks where you are (Ask for location): the waiting request, if any */
+  locationRequest: (slug: string, token: string) => call<LocationAsk | null>(slug, '/location-request', { token }),
+  answerLocation: (slug: string, token: string, id: number, body: { answer: 'share' | 'decline'; position?: { lat: number; lng: number; accuracy: number; ts?: number } }) =>
+    call<LocationAsk>(slug, `/location-request/${id}`, { method: 'POST', token, body: JSON.stringify(body) }),
   calendar: (slug: string, token: string, month?: string) => call<MyCalendar>(slug, `/calendar${month ? `?month=${month}` : ''}`, { token }),
   pushOn: (slug: string, token: string, payload: { subscription: unknown; lang: string; test?: boolean }) =>
     call<{ on: boolean; tested: boolean }>(slug, '/push', { method: 'POST', token, body: JSON.stringify(payload) }),

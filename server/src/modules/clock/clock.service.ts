@@ -594,8 +594,10 @@ export async function punch(
   const r = await applyTap(db, {
     userId: device.user_id, userName: device.user_name, fix: fix!, ip: ctx.ip, userAgent: ctx.userAgent,
     source: 'device', deviceId: device.id, flags, skew, clientTime: clip(body.clientTime, 40), by: null,
+    readings: [fix!, ...samples].map((f) => Math.round(f.accuracy * 10) / 10),
   });
-  await db.run(`UPDATE attendance_devices SET last_used_at = ?, ip_last = ? WHERE id = ?`, new Date(nowMs).toISOString(), ctx.ip ?? null, device.id);
+  // A saved tap proves location works on this device.
+  await db.run(`UPDATE attendance_devices SET last_used_at = ?, ip_last = ?, location_state = 'on', location_at = ? WHERE id = ?`, new Date(nowMs).toISOString(), ctx.ip ?? null, new Date(nowMs).toISOString(), device.id);
   return r;
 }
 
@@ -610,6 +612,8 @@ export async function applyTap(
     userId: string;
     userName: string;
     fix: Fix | null;
+    /** precision (m) of each reading behind this tap, newest first (shown when an office looks closer) */
+    readings?: number[];
     ip: string | null;
     userAgent: string | null;
     source: 'device' | 'card';
@@ -700,11 +704,12 @@ export async function applyTap(
       await db.run(
         `INSERT INTO staff_attendance
           (staff_id, staff_name, date, clock_in, status, academic_year_id, academic_term_id, staff_type, source,
-           in_device_id, in_lat, in_lng, in_accuracy_m, in_distance_m, in_zone_id, in_ip, flags, client_skew_ms, in_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           in_device_id, in_lat, in_lng, in_accuracy_m, in_distance_m, in_zone_id, in_ip, flags, client_skew_ms, in_by, in_readings)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         t.userId, t.userName, today, nowIso, status, academicYearId ?? null, academicTermId ?? null,
         hasSubjects ? 'teacher' : 'other', t.source, t.deviceId, fix!.lat, fix!.lng, fix!.accuracy, distance, zoneId, t.ip ?? null,
-        flags.length ? JSON.stringify(flags) : null, t.skew, t.by
+        flags.length ? JSON.stringify(flags) : null, t.skew, t.by,
+        t.readings?.length ? JSON.stringify(t.readings.slice(0, 11)) : null
       );
     } catch (err: any) {
       if (String(err?.message || '').includes('UNIQUE')) throw new ClockError(409, 'ALREADY_IN', 'Already checked in today.');
@@ -1001,4 +1006,6 @@ export async function blankOldCoordinates(db: Database): Promise<void> {
     cutoff
   );
   await db.run(`UPDATE attendance_events SET lat = NULL, lng = NULL WHERE school_date < ? AND lat IS NOT NULL`, cutoff);
+  // Shared locations ("Ask for location") are kept no longer than check-in coordinates.
+  await db.run(`UPDATE staff_location_requests SET lat = NULL, lng = NULL WHERE substr(created_at, 1, 10) < ? AND lat IS NOT NULL`, cutoff).catch(() => undefined);
 }

@@ -266,3 +266,23 @@ export async function runReminders(db: Database, slug: string): Promise<number> 
   if (nowMin % 60 === 0) await db.run(`DELETE FROM staff_clock_reminders WHERE date < date(?, '-14 day')`, today);
   return sent;
 }
+
+/**
+ * One notification to one person's check-in phone (Ask for location). 'none' when
+ * they have no phone with reminders on: the request still waits on their check-in page.
+ */
+export async function pushToUser(db: Database, userId: string, payload: PushPayload): Promise<'sent' | 'none'> {
+  const s = await db.get<any>(`SELECT p.* FROM staff_clock_push p JOIN attendance_devices d ON d.id = p.device_id AND d.status = 'active' WHERE p.user_id = ?`, userId);
+  if (!s) return 'none';
+  try {
+    const r = await sender({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, payload);
+    if (r === 'gone') {
+      await db.run(`DELETE FROM staff_clock_push WHERE id = ?`, s.id);
+      return 'none';
+    }
+    return 'sent';
+  } catch (err) {
+    console.error('[clock] push not sent:', (err as Error).message);
+    return 'none';
+  }
+}

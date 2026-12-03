@@ -11,6 +11,8 @@ import { useEventStream } from '../../hooks/useEventStream';
 import { UserAvatar } from '../../components/common/UserAvatar';
 import { ErrorState } from '../../components/common/ErrorState';
 import { StaffHistoryModal } from './StaffHistoryModal';
+import { AskLocationDialog, CheckReviewSheet, IssueList } from './QuickFix';
+import type { PersonIssue } from '../../api/staffClock';
 import { agoText, gateHeadline, gateModel, hhmm, toMin, type GateCheck, type GateKind, type GateMode, type GateWaiting } from './gate';
 
 /**
@@ -77,6 +79,11 @@ export const StaffClockGate: React.FC = () => {
   const [busy, setBusy] = useState<string | null>(null);
   const [sheet, setSheet] = useState<Sheet>(null);
   const [person, setPerson] = useState<{ id: string; name: string } | null>(null);
+  /** quick fixes: one person's problems, everyone's problems, a check to look at, a location to ask */
+  const [fixFor, setFixFor] = useState<{ id: string; name: string } | null>(null);
+  const [fixAll, setFixAll] = useState(false);
+  const [look, setLook] = useState<number | null>(null);
+  const [askFor, setAskFor] = useState<{ id: string; name: string } | null>(null);
   const [sound, setSound] = useState(() => { try { return localStorage.getItem(SOUND_KEY) === '1'; } catch { return false; } });
   const audio = useRef<AudioContext | null>(null);
   const seen = useRef<Set<string> | null>(null);
@@ -131,6 +138,15 @@ export const StaffClockGate: React.FC = () => {
   const local = new Date(now);
   const nowMin = ov?.now ? (toMin(ov.now.at) ?? 0) + Math.max(0, Math.floor((now - loadedAt) / 60_000)) : local.getHours() * 60 + local.getMinutes();
   const model = useMemo(() => (ov ? gateModel(ov, nowMin, mode) : null), [ov, nowMin, mode]);
+  /** today's problems per person (server personIssues.ts), only those worth fixing */
+  const issuesBy = useMemo(() => {
+    const m = new Map<string, { name: string; issues: PersonIssue[] }>();
+    for (const r of ov?.rows ?? []) {
+      const list = (r.issues ?? []).filter((i) => i.severity !== 'info');
+      if (list.length) m.set(r.userId, { name: r.name, issues: r.issues ?? [] });
+    }
+    return m;
+  }, [ov]);
   const head = model ? gateHeadline(model) : null;
   const key = (id: string) => `${mode}:${id}`;
   const toRemind = model ? model.remindIds.filter((id) => !sent.has(key(id))) : [];
@@ -200,6 +216,7 @@ export const StaffClockGate: React.FC = () => {
     { key: 'wait', dot: 'gray', label: words.waitTitle, n: model.waiting.length, on: false, open: () => { setFilter('all'); setTab('wait'); } },
     { key: 'check', dot: 'amber', label: 'To check', n: model.checks.length, on: feed === 'check', open: pickFeed('check') },
     { key: 'off', dot: 'muted', label: 'Day off today', n: model.dayOff, on: showOff, open: () => { if (showOff) { setFilter('all'); setTab('wait'); } else openOff(); } },
+    { key: 'fix', dot: 'amber', label: 'Need a fix', n: issuesBy.size, on: fixAll, open: () => setFixAll(true) },
   ] : [];
   const feedTitle = feed === 'ok' ? (mode === 'in' ? 'Arrived on time' : 'Left on time') : feed === 'warn' ? (mode === 'in' ? 'Arrived late' : 'Left early') : feed === 'check' ? 'To check' : words.eventsTitle;
   const clock = hhmm(nowMin);
@@ -304,6 +321,10 @@ export const StaffClockGate: React.FC = () => {
                       </span>
                       <span className="gt-tag sc-num">{w.status}</span>
                     </button>
+                    {issuesBy.has(w.userId) && (() => {
+                      const top = issuesBy.get(w.userId)!.issues.find((i) => i.severity !== 'info')!;
+                      return <button type="button" className="qf-chip" data-sev={top.severity} onClick={() => setFixFor({ id: w.userId, name: w.name })} data-testid="gate-issue">{top.title}</button>;
+                    })()}
                     {w.canRemind && (done
                       ? <span className="gt-sent" aria-label="Reminded"><Check size={18} /></span>
                       : <button type="button" className="gt-bell" aria-label={`Remind ${w.name} to check ${mode}`} disabled={!!busy} onClick={() => void remind([w.userId], w.userId)}><BellRing size={19} /><span>Remind</span></button>)}
@@ -331,9 +352,9 @@ export const StaffClockGate: React.FC = () => {
                       <small className="sc-num">{c.at ? `${c.at} · ` : ''}{c.reason}</small>
                     </span>
                     {can('STAFF_DEVICES_MANAGE')
-                      ? <button type="button" className="gt-btn gt-btn-dark gt-btn-sm" disabled={!!busy} onClick={() => void confirmHere(c)} data-testid="gate-confirm">Here</button>
+                      ? <button type="button" className="gt-btn gt-btn-dark gt-btn-sm" disabled={!!busy} onClick={() => void confirmHere(c)} data-testid="gate-confirm">They were here</button>
                       : null}
-                    <Link to="/staff/clock/people?tab=review" className="gt-btn gt-btn-sm" aria-label={`Review ${c.name}'s check-in`}>Review</Link>
+                    <button type="button" className="gt-btn gt-btn-sm" onClick={() => setLook(c.recordId)} aria-label={`Look closer at ${c.name}'s check-in`} data-testid="gate-look">Look closer</button>
                   </div>
                 ))}
               </div>
@@ -389,6 +410,36 @@ export const StaffClockGate: React.FC = () => {
           </div>
         </div>
       )}
+
+      {(fixFor || fixAll) && (
+        <div className="sc-sheet-back" onClick={() => { setFixFor(null); setFixAll(false); }}>
+          <aside className="sc-sheet cr-sheet" role="dialog" aria-modal="true" aria-label={fixFor ? `Fix ${fixFor.name}'s check-in` : 'People who need a fix'} onClick={(e) => e.stopPropagation()} data-testid="gate-fix-sheet">
+            <header className="sc-sheet-head">
+              <div>
+                <h2>{fixFor ? fixFor.name : <>Need a fix <span className="sc-sheet-count">{issuesBy.size}</span></>}</h2>
+                <p>{fixFor ? 'What stops them, and how to fix it now.' : 'Everyone with something that stops them checking in, or that the office should sort out.'}</p>
+              </div>
+              <button type="button" className="sc-btn sc-btn-sm" onClick={() => { setFixFor(null); setFixAll(false); }} aria-label="Close"><X size={16} /></button>
+            </header>
+            <div className="cr-body">
+              {(fixFor ? [[fixFor.id, issuesBy.get(fixFor.id)] as const] : [...issuesBy.entries()]).map(([id, entry]) => entry ? (
+                <section key={id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {!fixFor && (
+                    <button type="button" className="gt-clear" style={{ alignSelf: 'flex-start' }} onClick={() => setPerson({ id, name: entry.name })}>{entry.name}</button>
+                  )}
+                  <IssueList issues={entry.issues} hideInfo={!fixFor} ctx={{
+                    person: { id, name: entry.name }, link: ov?.link ?? null, onChanged: () => void load(),
+                    onLookCloser: (rid) => setLook(rid), onAskLocation: (p) => setAskFor(p),
+                  }} />
+                </section>
+              ) : <p key={id} className="gt-empty">Nothing to fix now.</p>)}
+              {!fixFor && issuesBy.size === 0 && <p className="gt-empty"><Check size={22} /> Nobody has a problem right now.</p>}
+            </div>
+          </aside>
+        </div>
+      )}
+      {look != null && <CheckReviewSheet key={look} recordId={look} onClose={() => setLook(null)} onDecided={() => void load()} />}
+      {askFor && <AskLocationDialog person={askFor} onClose={() => setAskFor(null)} onSent={() => void load()} />}
 
       {person && (
         <StaffHistoryModal key={person.id} personId={person.id} name={person.name}

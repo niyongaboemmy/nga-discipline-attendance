@@ -477,7 +477,7 @@ describe('the school admin side', () => {
     expect(r.body.data.flags).toEqual(expect.arrayContaining(['no_jitter', 'suspicious_accuracy']));
     const ov = await request(app).get('/api/staff/clock/overview?date=2026-12-02').set(authHeader(adminToken));
     const item = ov.body.data.review.find((x: any) => x.userId === '110');
-    expect(item.flagText).toContain('Location did not move between readings');
+    expect(item.flagText).toContain('The location did not move at all');
     expect((await request(app).post(`/api/staff/clock/attendance/${item.recordId}/review`).set(authHeader(adminToken)).send({ decision: 'invalid' })).body.code).toBe('REASON_REQUIRED');
     expect((await request(app).post(`/api/staff/clock/attendance/${item.recordId}/review`).set(authHeader(adminToken)).send({ decision: 'accepted' })).status).toBe(200);
     const ov2 = await request(app).get('/api/staff/clock/overview?date=2026-12-02').set(authHeader(adminToken));
@@ -1046,5 +1046,101 @@ describe('live changes for the Gate view', () => {
     expect((await request(app).get('/api/staff/clock/stream')).status).toBe(401);
     const { token } = await createTestUser(db, { id: '311', name: 'Plain Teacher', email: 'plain@school.rw', roleLevel: 'TEACHER' });
     expect((await request(app).get('/api/staff/clock/stream').set(authHeader(token))).status).toBe(403);
+  });
+});
+
+describe('plain-language checks, check-in device and asking for a location', () => {
+  it('saves the readings of a tap and explains a flagged check-in in plain words, with its map data', async () => {
+    misPerson(801, 'Readings Person', 'readings@gmail.com');
+    const phone = await newDevice();
+    now = kigali('07:20', '2026-12-07');
+    expect((await register('nga', 'readings@gmail.com', phone)).status).toBe(200);
+    const same = { ...INSIDE, accuracy: 20 };
+    const r = await tap('nga', phone, same, { samples: [same, same, same] });
+    expect(r.status).toBe(200);
+    const row = await db.get(`SELECT id, in_readings, flags FROM staff_attendance WHERE staff_id = '801'`);
+    expect(JSON.parse(row.in_readings)).toEqual([20, 20, 20, 20]);
+
+    const check = await request(app).get(`/api/staff/clock/attendance/${row.id}/check`).set(authHeader(adminToken));
+    expect(check.status).toBe(200);
+    expect(check.body.data).toMatchObject({ person: { id: '801', name: 'Readings Person' }, checkIn: '07:20', needsReview: true, readings: [20, 20, 20, 20], insideZone: true, pattern: { of: 1, flagged: 1 } });
+    expect(check.body.data.flags[0]).toMatchObject({ key: 'suspicious_accuracy', title: 'The location looked unusual', look: true });
+    expect(check.body.data.flags[0].means).toMatch(/fake-location app/);
+    expect(check.body.data.position).toMatchObject({ lat: same.lat, lng: same.lng, accuracy: 20 });
+    expect(check.body.data.zones.length).toBeGreaterThan(0);
+
+    // The day overview names the same flag with the plain title.
+    const ov = await request(app).get('/api/staff/clock/overview?date=2026-12-07').set(authHeader(adminToken));
+    const item = ov.body.data.review.find((x: any) => x.userId === '801');
+    expect(item.flagText).toContain('The location looked unusual');
+  });
+
+  it('knows whether location works on the device, and lists its health in the history', async () => {
+    misPerson(802, 'Location Person', 'loc@gmail.com');
+    const phone = await newDevice();
+    now = kigali('07:00', '2026-12-07');
+    await register('nga', 'loc@gmail.com', phone);
+    const state = (s: string) => request(app).post('/api/clock/nga/location-state').set('X-Clock-Device', phone.token!).send({ state: s });
+    expect((await state('blocked')).status).toBe(200);
+    expect((await state('sideways')).status).toBe(400);
+    let h = await request(app).get('/api/staff/clock/people/802/history').set(authHeader(adminToken));
+    expect(h.body.data.device).toMatchObject({ location_state: 'blocked' });
+    expect(h.body.data).toMatchObject({ pendingDevice: null, earlierDevices: [], recentChecks: { of: 0, needed: 0, open: 0 }, locationRequest: null });
+    // A saved tap proves location works.
+    await tap('nga', phone, INSIDE);
+    h = await request(app).get('/api/staff/clock/people/802/history').set(authHeader(adminToken));
+    expect(h.body.data.device.location_state).toBe('on');
+  });
+
+  it('asks a person for their location once: they see the reason, share or decline; requests expire', async () => {
+    misPerson(803, 'Asked Person', 'asked@gmail.com');
+    const phone = await newDevice();
+    now = kigali('10:00', '2026-12-07');
+    await register('nga', 'asked@gmail.com', phone);
+    const ask = (reason: string) => request(app).post('/api/staff/clock/people/803/location-request').set(authHeader(adminToken)).send({ reason });
+    expect((await ask('x')).status).toBe(400);
+    const a = await ask('Parent meeting starting');
+    expect(a.status).toBe(200);
+    expect(a.body.data.request).toMatchObject({ status: 'pending', reason: 'Parent meeting starting' });
+
+    const pending = await request(app).get('/api/clock/nga/location-request').set('X-Clock-Device', phone.token!);
+    expect(pending.body.data).toMatchObject({ id: a.body.data.request.id, reason: 'Parent meeting starting' });
+    const share = await request(app).post(`/api/clock/nga/location-request/${a.body.data.request.id}`).set('X-Clock-Device', phone.token!).send({ answer: 'share', position: { ...INSIDE, ts: Date.now() } });
+    expect(share.status).toBe(200);
+    expect(share.body.data).toMatchObject({ status: 'shared', inside: true, position: { lat: INSIDE.lat, lng: INSIDE.lng } });
+    // Answered once only.
+    expect((await request(app).post(`/api/clock/nga/location-request/${a.body.data.request.id}`).set('X-Clock-Device', phone.token!).send({ answer: 'decline' })).status).toBe(409);
+    const h = await request(app).get('/api/staff/clock/people/803/history').set(authHeader(adminToken));
+    expect(h.body.data.locationRequest).toMatchObject({ status: 'shared', inside: true });
+
+    // A second request is declined; a third one expires after 30 minutes.
+    const b = await ask('Where are you?');
+    expect((await request(app).post(`/api/clock/nga/location-request/${b.body.data.request.id}`).set('X-Clock-Device', phone.token!).send({ answer: 'decline' })).body.data.status).toBe('declined');
+    const c = await ask('Still need you');
+    now = kigali('10:31', '2026-12-07');
+    expect((await request(app).get('/api/clock/nga/location-request').set('X-Clock-Device', phone.token!)).body.data).toBeNull();
+    expect((await request(app).get('/api/staff/clock/people/803/history').set(authHeader(adminToken))).body.data.locationRequest).toMatchObject({ id: c.body.data.request.id, status: 'expired' });
+
+    // Nobody without a device can be asked; teachers cannot ask.
+    expect((await request(app).post('/api/staff/clock/people/999/location-request').set(authHeader(adminToken)).send({ reason: 'Hello there' })).status).toBe(409);
+    const { token } = await createTestUser(db, { id: '804', name: 'Plain Teacher 2', email: 'plain2@school.rw', roleLevel: 'TEACHER' });
+    expect((await request(app).post('/api/staff/clock/people/803/location-request').set(authHeader(token)).send({ reason: 'Hello there' })).status).toBe(403);
+  });
+});
+
+describe('quick fixes on the day overview', () => {
+  it('a refused tap and a sent check-out time show as issues with their fixes', async () => {
+    misPerson(805, 'Refused Person', 'refused@gmail.com');
+    const phone = await newDevice();
+    now = kigali('07:35');
+    await register('nga', 'refused@gmail.com', phone);
+    const r = await tap('nga', phone, FAR);
+    expect(r.status).toBe(403);
+    const ov = await request(app).get('/api/staff/clock/overview').set(authHeader(adminToken));
+    const row = ov.body.data.rows.find((x: any) => x.userId === '805');
+    expect(row.issues[0]).toMatchObject({ key: 'refused', fixes: ['ask_location'] });
+    expect(row.issues[0].detail).toMatch(/outside the school area/);
+    expect(ov.body.data.link).toMatch(/\/c\/nga$/);
+    expect(ov.body.data.needFix).toBeGreaterThan(0);
   });
 });
