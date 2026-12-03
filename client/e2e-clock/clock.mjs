@@ -334,7 +334,11 @@ async function edgeStates(browser, vp, theme) {
     await page.goto(`${BASE}/c/nga`);
     await page.getByTestId('gis').click();
     await page.getByRole('button', { name: /Yes, this is my/ }).click();
-    await expectText(page, 'Waiting for your school', `${tag} pending`);
+    // The screen names the school that has to approve, with its logo.
+    await expectText(page, 'Waiting for New Generation Academy', `${tag} pending`);
+    if (!(await page.getByTestId('msg-school').locator('.ck-logo').count())) fail(`${tag}: the waiting screen shows no school logo`);
+    if (!(await page.getByTestId('msg-school').innerText()).includes('New Generation Academy')) fail(`${tag}: the waiting screen does not name the school on top`);
+    if (!(await page.getByTestId('pending-facts').innerText()).includes('Grace Mukamana')) fail(`${tag}: the waiting screen does not name the staff member`);
     await shot(page, `${tag}-11-pending`);
     await ctx.close();
   }
