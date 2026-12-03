@@ -658,6 +658,13 @@ export function ClockApp() {
   const shared = { t, deviceWord, tablet };
   const school = boot?.school.name ?? '';
   const initials = schoolInitials(school);
+  /** The school this page belongs to, shown on top of the message screens (waiting, removed). */
+  const brand = school ? (
+    <div className="ck-msg-school" data-testid="msg-school">
+      <SchoolMark initials={initials} logoUrl={boot?.school.logoUrl} />
+      <b title={school}>{school}</b>
+    </div>
+  ) : undefined;
 
   return (
     <div className="ck-app">
@@ -790,18 +797,24 @@ export function ClockApp() {
       )}
 
       {view === 'pending' && (
-        <MessageScreen tone="blue" icon={<IconClock size={42} />} title={t('waiting')} lead={t('waitingLead')}
+        // Which school has to approve is the whole point of this screen: its logo and name come first.
+        <MessageScreen tone="blue" icon={<IconClock size={42} />} brand={brand}
+          title={t('waiting', { school: school || t('yourSchool') })} lead={t('waitingLead', { school: school || t('yourSchool') })}
           extra={me ? (
-            <div className="ck-keyvals">
-              <div><span>{t('newDevice')}</span><b>{me.device.label}</b></div>
-              <div><span>{t('asked')}</span><b>{safeFormat(locale, { timeZone: tz, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }, new Date(me.device.registeredAt))}</b></div>
-            </div>
+            <>
+              <div className="ck-keyvals" data-testid="pending-facts">
+                <div><span>{t('staffLabel')}</span><b>{me.person.name}</b></div>
+                <div><span>{t('newDevice')}</span><b>{me.device.label}</b></div>
+                <div><span>{t('asked')}</span><b>{safeFormat(locale, { timeZone: tz, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }, new Date(me.device.registeredAt))}</b></div>
+              </div>
+              <p className="ck-msg-note">{t('waitingAsk')}</p>
+            </>
           ) : undefined}
           action={<button className="ck-btn ck-btn-secondary ck-btn-block" onClick={() => void start()}>{t('checkAgain')}</button>} />
       )}
 
       {view === 'revoked' && (
-        <MessageScreen tone="red" icon={<IconDeviceOff size={42} tablet={tablet} />} title={t('removed', { device: deviceWord })} lead={t('removedLead', { device: deviceWord })}
+        <MessageScreen tone="red" icon={<IconDeviceOff size={42} tablet={tablet} />} brand={brand} title={t('removed', { device: deviceWord })} lead={t('removedLead', { device: deviceWord })}
           action={<button className="ck-btn ck-btn-primary ck-btn-block" onClick={() => setView('welcome')}>{t('registerAgain', { device: deviceWord })}</button>} />
       )}
 
@@ -1062,10 +1075,11 @@ function LoadingScreen({ t }: { t: T }) {
   );
 }
 
-function MessageScreen({ tone, icon, title, lead, extra, action }: { tone: 'blue' | 'amber' | 'red'; icon: React.ReactNode; title: string; lead: string; extra?: React.ReactNode; action?: React.ReactNode }) {
+function MessageScreen({ tone, icon, title, lead, extra, action, brand }: { tone: 'blue' | 'amber' | 'red'; icon: React.ReactNode; title: string; lead: string; extra?: React.ReactNode; action?: React.ReactNode; brand?: React.ReactNode }) {
   return (
     <main className="ck-screen ck-cardscreen">
       <div className="ck-card">
+        {brand}
         <div className="ck-card-head">
           <div className={`ck-badge${tone === 'amber' ? ' ck-badge-amber' : tone === 'red' ? ' ck-badge-red' : ''}`}>{icon}</div>
           <h1>{title}</h1>
