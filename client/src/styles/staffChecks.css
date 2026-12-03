@@ -165,3 +165,88 @@ button.lc:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px
 .lc-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-card); color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; transition: border-color .15s ease, background .15s ease; }
 .lc-row:hover { border-color: var(--primary); background: var(--bg-subtle); }
 .lc-row > svg { color: var(--text-tertiary); flex-shrink: 0; }
+
+/* full-screen map side panel: status card + attendance (StaffDeviceTab → PersonLocations) */
+.pp-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: 18px; background: var(--bg-subtle); border: 1px solid var(--border); }
+.pp-card p { margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.4; }
+.pp-head { display: flex; align-items: center; gap: 8px; }
+.pp-head b { flex: 1; font-size: 15px; color: var(--text-primary); }
+.pp-dot { width: 10px; height: 10px; border-radius: 999px; background: var(--text-tertiary); flex-shrink: 0; }
+.pp-card[data-online] { background: var(--status-present-bg); border-color: transparent; }
+.pp-card[data-online] .pp-dot { background: #059669; animation: gt-live-dot 1.6s ease-in-out infinite; }
+.pp-warn { color: var(--danger) !important; font-weight: 600; }
+.pp-facts { margin: 0; display: grid; gap: 4px; }
+.pp-facts div { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.pp-facts dt { color: var(--text-tertiary); }
+.pp-facts dd { margin: 0; color: var(--text-primary); font-weight: 600; text-align: right; }
+.pp-req { font-weight: 600; color: var(--primary) !important; }
+.pp-req[data-state="declined"] { color: var(--status-late) !important; }
+.pp-card .sc-btn { align-self: stretch; justify-content: center; border-radius: 999px; }
+.pp-hist { display: flex; flex-direction: column; gap: 10px; }
+.pp-stats { margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.pp-stats div { padding: 8px 10px; border-radius: 14px; background: var(--bg-subtle); display: flex; flex-direction: column; gap: 2px; }
+.pp-stats dt { font-size: 11px; color: var(--text-tertiary); }
+.pp-stats dd { margin: 0; font-size: 15px; font-weight: 800; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.pp-stats dd[data-warn] { color: var(--status-late); }
+.pp-days { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.pp-days button { width: 100%; display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; border: 1px solid transparent; background: var(--bg-subtle); color: var(--text-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.pp-days button:hover:not(:disabled) { border-color: var(--primary); }
+.pp-days button[aria-pressed="true"] { border-color: var(--primary); background: var(--primary-light); }
+.pp-days button:disabled { cursor: default; opacity: .7; }
+.pp-days b { font-weight: 700; }
+.pp-days span { color: var(--text-secondary); }
+.pp-days em { font-style: normal; font-weight: 700; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-card); color: var(--text-secondary); }
+.pp-days em[data-kind="on_time"] { color: var(--status-present); }
+.pp-days em[data-kind="late"] { color: var(--status-late); }
+.pp-days em[data-kind="absent"], .pp-days em[data-kind="invalid"] { color: var(--danger); }
+.pp-days em[data-kind="today"] { color: var(--primary); }
+.pp-none { font-size: 12px; color: var(--text-tertiary); }
+@keyframes gt-live-dot { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .pp-card[data-online] .pp-dot { animation: none; } }
+
+/* map hover info, pin details card, legend */
+.leaflet-tooltip.cm-info { width: 240px; max-width: 260px; white-space: normal; display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 14px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-secondary); font-size: 12px; line-height: 1.4; box-shadow: none; }
+.leaflet-tooltip.cm-info b { color: var(--text-primary); font-size: 13px; }
+.leaflet-tooltip.cm-info::before { display: none; }
+.leaflet-interactive { cursor: pointer; }
+.cm-popup .leaflet-popup-content-wrapper { border-radius: 18px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-primary); box-shadow: none; }
+.cm-popup .leaflet-popup-tip { background: var(--bg-card); box-shadow: none; border: 1px solid var(--border); }
+.cm-popup .leaflet-popup-content { margin: 12px 14px; }
+.cm-pop { display: grid; grid-template-columns: 10px 1fr; column-gap: 8px; row-gap: 3px; align-items: center; min-width: 190px; font-size: 12px; }
+.cm-pop i { width: 10px; height: 10px; border-radius: 999px; }
+.cm-pop b { font-size: 14px; }
+.cm-pop span, .cm-pop small, .cm-pop a { grid-column: 2; }
+.cm-pop span { color: var(--text-secondary); }
+.cm-pop small { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.cm-pop a { margin-top: 6px; justify-self: start; padding: 5px 12px; border-radius: 999px; background: var(--primary); color: #fff !important; font-weight: 700; text-decoration: none; }
+.cm-legend { position: absolute; right: 60px; top: 56px; z-index: 500; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; pointer-events: auto; }
+.cm-legend span { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: color-mix(in srgb, var(--bg-card) 92%, transparent); backdrop-filter: blur(8px); border: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--text-secondary); cursor: help; }
+.cm-lg-zone, .cm-lg-acc { width: 12px; height: 12px; border-radius: 999px; }
+.cm-lg-zone { border: 2px solid #3b82f6; background: rgba(59, 130, 246, .18); }
+.cm-lg-acc { border: 2px dashed #059669; background: rgba(5, 150, 105, .14); }
+
+/* location chip looks + its details card */
+.lc[data-look="was_live"] { background: var(--status-present-bg); color: var(--status-present); }
+.lc[data-look="was_live"] .lc-dot { background: transparent; border: 2px solid currentColor; }
+.lc[data-look="was_live"] .lc-dot svg { color: currentColor; }
+.lc[data-look="seen"] { background: var(--primary-light); color: var(--primary); }
+button.lc[aria-expanded="true"] { border-color: currentColor; }
+.lc-card { position: fixed; z-index: calc(var(--z-modal, 1000) + 80); width: 300px; padding: 14px; border-radius: 20px; background: var(--bg-card); border: 1px solid var(--border-strong, var(--border)); color: var(--text-primary); display: flex; flex-direction: column; gap: 10px; animation: lc-in .14s ease-out; }
+.lc-card[data-up] { animation-name: lc-in-up; }
+.lc-card-head { display: flex; align-items: center; gap: 8px; }
+.lc-card-head b { font-size: 15px; }
+.lc-card .lc-dot { width: 26px; height: 26px; color: var(--text-tertiary); }
+.lc-card[data-look="live"] .lc-dot, .lc-card[data-look="was_live"] .lc-dot { color: var(--status-present); }
+.lc-card[data-look="seen"] .lc-dot { color: var(--primary); }
+.lc-card[data-look="blocked"] .lc-dot { color: var(--danger); }
+.lc-card[data-look="off"] .lc-dot { color: var(--status-late); }
+.lc-card dl { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.lc-card dl div { display: flex; flex-direction: column; gap: 1px; padding: 6px 10px; border-radius: 12px; background: var(--bg-subtle); }
+.lc-card dt { font-size: 11px; color: var(--text-tertiary); }
+.lc-card dd { margin: 0; font-size: 13px; font-weight: 600; }
+.lc-card p { margin: 0; font-size: 11px; color: var(--text-tertiary); line-height: 1.4; }
+.lc-card-actions { display: flex; gap: 6px; }
+.lc-card-actions .sc-btn { flex: 1; justify-content: center; border-radius: 999px; }
+@keyframes lc-in { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes lc-in-up { from { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .lc-card { animation: none; } }

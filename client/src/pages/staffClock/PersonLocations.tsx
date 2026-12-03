@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, Radio } from 'lucide-react';
 import { staffClockApi, type DayLocations, type DayPosition, type LocationStatus } from '../../api/staffClock';
 import { LocationChip } from './LocationChip';
@@ -23,7 +23,15 @@ const dayWord = (d: string, today: string) =>
 const where = (p: { inside: boolean | null; distance: number | null }) =>
   p.inside === true ? 'inside the school area' : p.inside === false ? (p.distance != null ? `${p.distance >= 1000 ? `${(p.distance / 1000).toFixed(1)} km` : `${Math.round(p.distance)} m`} from school` : 'outside the school area') : '';
 
-export function PersonLocations({ personId, name, watching = false, onLive, status }: { personId: string; name: string; watching?: boolean; onLive?: (live: boolean) => void; status?: LocationStatus | null }) {
+export function PersonLocations({ personId, name, watching = false, onLive, status, panelTop, panelExtra, overlay, onFullChange }: {
+  personId: string; name: string; watching?: boolean; onLive?: (live: boolean) => void; status?: LocationStatus | null;
+  /** full-screen panel: shown under the title (status, request button) */
+  panelTop?: ReactNode;
+  /** full-screen panel: shown after the day's positions (history); can move the map to a day */
+  panelExtra?: (api: { date: string; today: string; keptFrom: string; setDate: (d: string) => void }) => ReactNode;
+  overlay?: ReactNode;
+  onFullChange?: (full: boolean) => void;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => { const t = window.setInterval(() => setNow(Date.now()), 30_000); return () => window.clearInterval(t); }, []);
   const [date, setDate] = useState<string | null>(null);
@@ -58,11 +66,11 @@ export function PersonLocations({ personId, name, watching = false, onLive, stat
     const day: DayPosition[] = [...data.points].reverse(); // newest first
     const out: MapPoint[] = [];
     if (live && isToday && live.position) {
-      out.push({ ...live.position, label: `Now ${hm(live.lastAt)}`, tone: live.inside === false ? 'amber' : 'green' });
+      out.push({ ...live.position, label: `Now ${hm(live.lastAt)}`, detail: `Sharing live · ${where(live) || 'position'}`, tone: live.inside === false ? 'amber' : 'green' });
     }
     for (const p of day) {
       if (live && p.kind === 'shared' && p.lat === live.position?.lat && p.lng === live.position?.lng) continue;
-      out.push({ lat: p.lat, lng: p.lng, accuracy: p.accuracy, label: `${KIND[p.kind]} ${hm(p.at)}`, tone: out.length === 0 ? (p.inside === false ? 'amber' : 'green') : p.kind === 'check_out' ? 'blue' : p.inside === false ? 'amber' : 'blue' });
+      out.push({ lat: p.lat, lng: p.lng, accuracy: p.accuracy, label: `${KIND[p.kind]} ${hm(p.at)}`, detail: where(p) || undefined, tone: out.length === 0 ? (p.inside === false ? 'amber' : 'green') : p.kind === 'check_out' ? 'blue' : p.inside === false ? 'amber' : 'blue' });
     }
     return out;
   }, [data, live, isToday]);
@@ -82,6 +90,7 @@ export function PersonLocations({ personId, name, watching = false, onLive, stat
   const panel = (
     <div className="pl-panel">
       <div className="pl-h">{first}'s positions</div>
+      {panelTop}
       <div className="pl-nav">
         <button type="button" className="cm-btn" disabled={!canPrev} onClick={() => setDate(addDay(cur, -1))} aria-label="Previous day"><ChevronLeft size={16} /></button>
         <input type="date" className="pl-date" value={cur} min={data.keptFrom} max={data.today} onChange={(e) => e.target.value && setDate(e.target.value)} aria-label="Pick a day" />
@@ -106,6 +115,7 @@ export function PersonLocations({ personId, name, watching = false, onLive, stat
         ))}
         {data.points.length === 0 && !live && <li><span>No positions on this day.</span></li>}
       </ol>
+      {panelExtra?.({ date: cur, today: data.today, keptFrom: data.keptFrom, setDate })}
       <p className="pl-note">Locations are kept from {dayWord(data.keptFrom, data.today)}. A phone only sends its location while the check-in page is open on it.</p>
     </div>
   );
@@ -129,6 +139,8 @@ export function PersonLocations({ personId, name, watching = false, onLive, stat
         height={300}
         label={`Map: ${first}'s positions on ${dayWord(cur, data.today)}`}
         panel={panel}
+        fullOverlay={overlay}
+        onFullChange={onFullChange}
         badge={live
           ? <span className="cm-live" data-testid="map-location-status"><Radio size={13} /> Live now · until {hm(live.liveUntil)}</span>
           : status ? <LocationChip status={status.state === 'live' ? { ...status, state: 'on' } : status} now={now} testId="map-location-status" /> : undefined}

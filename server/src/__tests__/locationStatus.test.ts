@@ -18,5 +18,8 @@ describe('location status: live, on, blocked, off, not known', () => {
     expect(locationStatusOf({ device: dev('blocked', '2026-12-03T09:00:00Z', 1), positions: [], live: { lastAt: '2026-12-03T09:01:00Z', liveUntil: '2026-12-03T09:15:00Z' } }))
       .toMatchObject({ state: 'live', liveUntil: '2026-12-03T09:15:00Z', autoShare: true });
     expect(locationStatusOf({ device: null, positions: [], live: null })).toMatchObject({ state: 'unknown', at: null });
+    // live earlier today: kept as a fact, but not while sharing live again
+    expect(locationStatusOf({ device: null, positions: [], live: null, liveEndedAt: '2026-12-03T08:15:00Z' })).toMatchObject({ state: 'unknown', liveEndedAt: '2026-12-03T08:15:00Z' });
+    expect(locationStatusOf({ device: null, positions: [], live: { lastAt: null, liveUntil: '2026-12-03T09:15:00Z' }, liveEndedAt: '2026-12-03T08:15:00Z' }).liveEndedAt).toBeNull();
   });
 });

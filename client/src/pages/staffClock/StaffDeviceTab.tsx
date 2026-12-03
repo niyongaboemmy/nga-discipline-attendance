@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { CheckCircle2, MapPin, Monitor, RotateCcw, Smartphone, Tablet } from 'lucide-react';
+import type { HistoryKind } from '../../api/staffClock';
 import { ApiError } from '../../api/client';
 import { staffClockApi, type PersonHistory } from '../../api/staffClock';
 import { useToast } from '../../context/ToastContext';
 import { PersonLocations } from './PersonLocations';
 import { LocationChip } from './LocationChip';
-import { locationSentence } from './locationWords';
+import { agoWord, locationSentence } from './locationWords';
 import { AskLocationDialog, CheckReviewSheet, IssueList } from './QuickFix';
 import { Spinner } from './StaffClockHeader';
 
@@ -30,6 +31,9 @@ const REVOKE_WORDS: Record<string, string> = {
   'Signed out by the office': 'reset by the office',
 };
 const REASONS = ['Lost or new phone', 'Wrong Google account', 'Shared computer', 'Other'];
+const DAY_WORD: Partial<Record<HistoryKind, string>> = { on_time: 'On time', late: 'Late', absent: 'Absent', invalid: 'Marked invalid', off: 'No school', today: 'Today' };
+const shortDay = (d: string, today: string) =>
+  d === today ? 'Today' : new Date(`${d}T12:00:00Z`).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
 
 export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHistory; canManage: boolean; onChanged: () => void }) {
   const toast = useToast();
@@ -49,6 +53,8 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
   const base = data.locationStatus ?? { state: 'unknown' as const, at: null, source: null, liveUntil: null, autoShare: !!d?.auto_share };
   const locStatus = isLive && base.state !== 'live' ? { ...base, state: 'live' as const } : !isLive && base.state === 'live' ? { ...base, state: 'on' as const } : base;
   const locOff = locStatus.state === 'blocked' || locStatus.state === 'off';
+  const [mapFull, setMapFull] = useState(false);
+  const online = locStatus.state === 'live';
   const ctx = {
     person: { id: data.person.id, name: data.person.name },
     link: data.link ?? null,
@@ -73,6 +79,70 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
   };
 
   const locText = locStatus.state === 'live' ? 'Sharing live' : locStatus.state === 'on' ? `Working${locStatus.at ? ` (${day(locStatus.at)} ${time(locStatus.at)})` : ''}` : locStatus.state === 'blocked' ? 'Blocked on the phone' : locStatus.state === 'off' ? 'Could not be found' : 'Not known yet';
+
+  const askButton = canManage && d ? (
+    locOff
+      ? <button type="button" className="sc-btn sc-btn-sm sc-btn-primary" onClick={() => setAsk(true)} data-testid="map-panel-ask"><MapPin size={15} /> Ask to turn location on</button>
+      : <button type="button" className="sc-btn sc-btn-sm sc-btn-primary" onClick={() => setAsk(true)} disabled={online || lr?.status === 'pending'} data-testid="map-panel-ask"><MapPin size={15} /> {online ? 'Sharing live now' : lr?.status === 'pending' ? 'Waiting for their answer' : 'Get a fresh location'}</button>
+  ) : null;
+
+  // Full-screen map side panel: online or not, the device, the request, and the attendance history.
+  const panelTop = (
+    <section className="pp-card" data-online={online || undefined} data-testid="map-panel-status">
+      <div className="pp-head">
+        <span className="pp-dot" aria-hidden />
+        <b>{online ? 'Online now' : 'Offline'}</b>
+        <LocationChip status={locStatus} now={openedAt} compact />
+      </div>
+      <p>{online
+        ? `Sharing live${locStatus.liveUntil ? ` until ${time(locStatus.liveUntil)}` : ''} · the map follows them`
+        : locStatus.at ? `Last seen ${agoWord(locStatus.at, openedAt)}${locStatus.source === 'check_in' ? ' at check-in' : locStatus.source === 'check_out' ? ' at check-out' : locStatus.source === 'shared' ? ' when they shared' : ''}` : 'No position yet'}
+      </p>
+      {locStatus.state === 'blocked' && <p className="pp-warn">Location is blocked on their phone. Ask them to allow it for the check-in page.</p>}
+      {d ? (
+        <dl className="pp-facts">
+          <div><dt>Device</dt><dd>{deviceName(d)}</dd></div>
+          <div><dt>Sharing</dt><dd>{d.auto_share ? 'Automatic when the school asks' : 'Asks each time'}</dd></div>
+          <div><dt>Last check-in</dt><dd>{d.last_used_at ? `${day(d.last_used_at)} ${time(d.last_used_at)}` : 'Not yet'}</dd></div>
+        </dl>
+      ) : <p>No check-in device right now.</p>}
+      {lr && (lr.status === 'pending' || lr.status === 'declined') && (
+        <p className="pp-req" data-state={lr.status}>{lr.status === 'pending' ? `Asked at ${time(lr.createdAt)} · waiting for ${first}` : `${first} chose not to share (${time(lr.answeredAt)})`}</p>
+      )}
+      {askButton}
+    </section>
+  );
+  const s = data.summary;
+  const recent = data.days.filter((x) => DAY_WORD[x.kind]).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 14);
+  const panelExtra = ({ date, keptFrom, setDate }: { date: string; today: string; keptFrom: string; setDate: (d: string) => void }) => (
+    <section className="pp-hist" data-testid="map-panel-history">
+      <div className="pl-h">Attendance</div>
+      <dl className="pp-stats">
+        <div><dt>Came</dt><dd>{s.attended}/{s.schoolDays}</dd></div>
+        <div><dt>On time</dt><dd>{s.onTime}</dd></div>
+        <div><dt>Late</dt><dd data-warn={s.late > 0 || undefined}>{s.late}</dd></div>
+        <div><dt>Absent</dt><dd data-warn={s.absent > 0 || undefined}>{s.absent}</dd></div>
+        <div><dt>Usual arrival</dt><dd>{s.avgIn ?? '—'}</dd></div>
+        <div><dt>Rate</dt><dd>{s.rate != null ? `${s.rate}%` : '—'}</dd></div>
+      </dl>
+      <ol className="pp-days">
+        {recent.map((x) => {
+          const hasMap = x.date >= keptFrom;
+          return (
+            <li key={x.date}>
+              <button type="button" aria-pressed={x.date === date} disabled={!hasMap} onClick={() => setDate(x.date)} title={hasMap ? 'Show this day on the map' : 'No positions kept for this day'}>
+                <b>{shortDay(x.date, data.today)}</b>
+                <span className="sc-num">{x.in ? `${x.in}${x.out ? ` – ${x.out}` : x.noOut ? ' · no check-out' : ''}` : '—'}</span>
+                <em data-kind={x.kind}>{DAY_WORD[x.kind]}</em>
+              </button>
+            </li>
+          );
+        })}
+        {recent.length === 0 && <li><span className="pp-none">No school days yet.</span></li>}
+      </ol>
+    </section>
+  );
+  const askDialog = ask ? <AskLocationDialog person={ctx.person} locationOff={locOff} automatic={!!d?.auto_share} onClose={() => setAsk(false)} onSent={onChanged} /> : null;
 
   return (
     <div className="dv" data-testid="staff-device">
@@ -114,7 +184,8 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
           </small>
         </div>
       )}
-      {d && <PersonLocations personId={data.person.id} name={data.person.name} watching={lr?.status === 'pending'} onLive={setIsLive} status={locStatus} />}
+      {d && <PersonLocations personId={data.person.id} name={data.person.name} watching={lr?.status === 'pending'} onLive={setIsLive} status={locStatus}
+        panelTop={panelTop} panelExtra={panelExtra} overlay={mapFull ? askDialog : null} onFullChange={setMapFull} />}
 
 
       <h3 className="dv-h">{issues.some((i) => i.severity !== 'info') ? 'Things to sort out' : issues.length ? 'Just so you know' : 'All good'}</h3>
@@ -168,7 +239,7 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
           </div>
         </div>
       )}
-      {ask && <AskLocationDialog person={ctx.person} locationOff={locOff} automatic={!!d?.auto_share} onClose={() => setAsk(false)} onSent={onChanged} />}
+      {!mapFull && askDialog}
       {look != null && <CheckReviewSheet key={look} recordId={look} onClose={() => setLook(null)} onDecided={onChanged} />}
     </div>
   );
