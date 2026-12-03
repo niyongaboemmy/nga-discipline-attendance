@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { CheckCircle2, MapPin, Monitor, RotateCcw, Smartphone, Tablet } from 'lucide-react';
 import { ApiError } from '../../api/client';
 import { staffClockApi, type PersonHistory } from '../../api/staffClock';
 import { useToast } from '../../context/ToastContext';
-import { ClockMap } from './ClockMap';
+import { PersonLocations } from './PersonLocations';
 import { AskLocationDialog, CheckReviewSheet, IssueList } from './QuickFix';
 import { Spinner } from './StaffClockHeader';
 
@@ -40,21 +40,18 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
   const d = data.device ?? null;
   const issues = data.issues ?? [];
   const lr = data.locationRequest ?? null;
-  // Their last known positions: shown at once, no asking (newest first).
+  // Status of their location, and whether a request or live sharing is running (the map follows it).
+  const [isLive, setIsLive] = useState(false);
+  const [openedAt] = useState(() => Date.now());
   const known = data.lastKnown ?? [];
-  const KIND_WORD = { check_in: 'check-in', check_out: 'check-out', shared: 'shared' } as const;
-  const knownPoints = useMemo(() => known.map((p, n) => ({
-    lat: p.lat, lng: p.lng, accuracy: p.accuracy,
-    label: `${KIND_WORD[p.kind]} ${time(p.at)}`,
-    tone: n === 0 ? (p.inside === false ? 'amber' as const : 'green' as const) : 'blue' as const,
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  })), [data.lastKnown]);
-  const latest = known[0] ?? null;
-  const whenWord = (iso: string) => {
-    const d0 = new Date(iso);
-    const today = new Date();
-    return d0.toDateString() === today.toDateString() ? `today ${time(iso)}` : `${day(iso)} ${time(iso)}`;
+  const lastSeen = [known[0]?.at, d?.location_at].filter(Boolean).sort().reverse()[0] ?? null;
+  const ago = (iso: string | null) => {
+    if (!iso) return '';
+    const min = Math.round((openedAt - new Date(iso).getTime()) / 60000);
+    return min < 1 ? 'just now' : min < 60 ? `${min} min ago` : min < 24 * 60 ? `${Math.round(min / 60)} h ago` : day(iso);
   };
+  const locOff = d?.location_state === 'blocked' || d?.location_state === 'off' || d?.location_state === 'unavailable';
+  const status = isLive ? { tone: 'green', word: 'Live now' } : d?.location_state === 'on' ? { tone: 'green', word: 'Location on' } : d?.location_state === 'blocked' ? { tone: 'red', word: 'Location blocked' } : locOff ? { tone: 'amber', word: 'Location off or not found' } : { tone: 'gray', word: 'Location not known yet' };
   const ctx = {
     person: { id: data.person.id, name: data.person.name },
     link: data.link ?? null,
@@ -111,20 +108,18 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
         </div>
       )}
 
-      {latest ? (
-        <div className="dv-shared" data-testid="last-known">
-          <b>Last known location: {whenWord(latest.at)} at {KIND_WORD[latest.kind]}</b>
+      {d && (
+        <div className="pl-status" data-testid="location-status">
+          <span className="pl-pill" data-tone={status.tone}><i />{status.word}</span>
           <small>
-            {latest.inside === true ? 'Inside the school area' : latest.inside === false ? `Outside the school area${latest.distance != null ? `, about ${Math.round(latest.distance)} m away` : ''}` : 'Not compared with the school area'}
-            {` · about ${Math.round(latest.accuracy)} m precise`}
-            {known.length > 1 ? ` · also on the map: ${known.slice(1).map((k) => `${KIND_WORD[k.kind]} ${time(k.at)}`).join(', ')}` : ''}
+            {lastSeen ? `Last position ${ago(lastSeen)}` : 'No position yet'}
+            {' · '}
+            {d.auto_share ? 'Shares automatically when the school asks' : 'Asks each time before sharing'}
           </small>
-          <ClockMap zones={data.zones ?? []} points={knownPoints} height={220} label={`Map: where ${first}'s phone last was`} />
-          <small style={{ color: 'var(--text-tertiary)' }}>A phone only sends its location when the check-in page is open on it. For where {first} is right now, use "Get a fresh location".</small>
         </div>
-      ) : d ? (
-        <div className="dv-ok">No location from the last 7 days yet. It appears after {first}'s next check-in, or use "Get a fresh location".</div>
-      ) : null}
+      )}
+      {d && <PersonLocations personId={data.person.id} name={data.person.name} watching={lr?.status === 'pending'} onLive={setIsLive} />}
+
 
       <h3 className="dv-h">{issues.some((i) => i.severity !== 'info') ? 'Things to sort out' : issues.length ? 'Just so you know' : 'All good'}</h3>
       {issues.length ? <IssueList issues={issues} ctx={ctx} /> : (
@@ -150,7 +145,11 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
 
       {canManage && (
         <div className="dv-foot">
-          {d ? <button type="button" className="sc-btn sc-btn-sm" onClick={() => setAsk(true)} data-testid="device-ask-location"><MapPin size={15} /> Get a fresh location</button> : <span />}
+          {d ? (
+            locOff
+              ? <button type="button" className="sc-btn sc-btn-sm sc-btn-primary" onClick={() => setAsk(true)} data-testid="device-ask-location"><MapPin size={15} /> Ask to turn location on</button>
+              : <button type="button" className="sc-btn sc-btn-sm sc-btn-primary" onClick={() => setAsk(true)} data-testid="device-ask-location" disabled={isLive}><MapPin size={15} /> {isLive ? 'Sharing live now' : 'Get a fresh location'}</button>
+          ) : <span />}
           {d && <button type="button" className="sc-btn sc-btn-sm sc-btn-danger" onClick={() => setResetOpen(true)} data-testid="device-reset"><RotateCcw size={15} /> Reset device</button>}
         </div>
       )}
@@ -173,7 +172,7 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
           </div>
         </div>
       )}
-      {ask && <AskLocationDialog person={ctx.person} onClose={() => setAsk(false)} onSent={onChanged} />}
+      {ask && <AskLocationDialog person={ctx.person} locationOff={locOff} automatic={!!d?.auto_share} onClose={() => setAsk(false)} onSent={onChanged} />}
       {look != null && <CheckReviewSheet key={look} recordId={look} onClose={() => setLook(null)} onDecided={onChanged} />}
     </div>
   );

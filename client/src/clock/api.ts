@@ -162,7 +162,7 @@ export interface PhoneTapStatus {
 }
 
 /** "Ask for location": the school office asks where you are, once. */
-export interface LocationAsk { id: number; status: string; reason: string; requestedBy: string | null; createdAt: string; expiresAt: string }
+export interface LocationAsk { id: number; status: string; mode?: 'once' | 'live'; reason: string; requestedBy: string | null; createdAt: string; expiresAt: string }
 
 export const clockApi = {
   bootstrap: (slug: string) => call<Bootstrap>(slug, '/bootstrap'),
@@ -175,12 +175,20 @@ export const clockApi = {
   claimHandoff: (slug: string, payload: Record<string, unknown>) => call<Registered>(slug, '/handoff/claim', { method: 'POST', body: JSON.stringify(payload) }),
   /** Sign this device out: the page asks for Google sign-in again. */
   signOut: (slug: string, token: string) => call<{ signedOut: boolean }>(slug, '/signout', { method: 'POST', token, body: '{}' }),
+  /** live sharing running now (resumed after a reload) */
+  locationLive: (slug: string, token: string) => call<{ id: number; liveUntil: string; reason: string } | null>(slug, '/location-live', { token }),
+  liveUpdate: (slug: string, token: string, id: number, position: { lat: number; lng: number; accuracy: number; ts?: number }) =>
+    call<unknown>(slug, `/location-request/${id}/live`, { method: 'POST', token, body: JSON.stringify({ position }) }),
+  liveStop: (slug: string, token: string, id: number) => call<unknown>(slug, `/location-request/${id}/stop`, { method: 'POST', token, body: '{}' }),
+  /** "share automatically when the school asks" */
+  autoShare: (slug: string, token: string) => call<{ on: boolean }>(slug, '/auto-share', { token }),
+  setAutoShare: (slug: string, token: string, on: boolean) => call<{ on: boolean }>(slug, '/auto-share', { method: 'POST', token, body: JSON.stringify({ on }) }),
   /** whether location works on this device: on / blocked / off / unavailable */
   locationState: (slug: string, token: string, state: 'on' | 'blocked' | 'off' | 'unavailable') =>
     call<unknown>(slug, '/location-state', { method: 'POST', token, body: JSON.stringify({ state }) }),
   /** the office asks where you are (Ask for location): the waiting request, if any */
   locationRequest: (slug: string, token: string) => call<LocationAsk | null>(slug, '/location-request', { token }),
-  answerLocation: (slug: string, token: string, id: number, body: { answer: 'share' | 'decline'; position?: { lat: number; lng: number; accuracy: number; ts?: number } }) =>
+  answerLocation: (slug: string, token: string, id: number, body: { answer: 'share' | 'share_live' | 'decline'; position?: { lat: number; lng: number; accuracy: number; ts?: number } }) =>
     call<LocationAsk>(slug, `/location-request/${id}`, { method: 'POST', token, body: JSON.stringify(body) }),
   calendar: (slug: string, token: string, month?: string) => call<MyCalendar>(slug, `/calendar${month ? `?month=${month}` : ''}`, { token }),
   pushOn: (slug: string, token: string, payload: { subscription: unknown; lang: string; test?: boolean }) =>

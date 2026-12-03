@@ -1008,4 +1008,5 @@ export async function blankOldCoordinates(db: Database): Promise<void> {
   await db.run(`UPDATE attendance_events SET lat = NULL, lng = NULL WHERE school_date < ? AND lat IS NOT NULL`, cutoff);
   // Shared locations ("Ask for location") are kept no longer than check-in coordinates.
   await db.run(`UPDATE staff_location_requests SET lat = NULL, lng = NULL WHERE substr(created_at, 1, 10) < ? AND lat IS NOT NULL`, cutoff).catch(() => undefined);
+  await db.run(`DELETE FROM staff_location_trail WHERE substr(at, 1, 10) < ?`, cutoff).catch(() => undefined);
 }

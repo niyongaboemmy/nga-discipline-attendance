@@ -11,7 +11,7 @@ import { addPairReading, pairingExists } from './pairing.js';
 import { polygonFromZone } from './geofence.js';
 import { createPhoneTap, previewPhoneTap, readPhoneTap, submitPhoneTap } from './phoneTap.js';
 import { createHandoff, HANDOFF_RE, takeHandoff } from './handoff.js';
-import { answerRequest, pendingFor, reportLocationState } from './locationRequests.js';
+import { answerRequest, autoShareOf, liveFor, pendingFor, reportLocationState, setAutoShare, stopLive, updateLive } from './locationRequests.js';
 import { hasSubscription, parseSubscription, removeSubscription, saveSubscription, sendTest, vapidKeys } from './reminders.js';
 import {
   challengeFor,
@@ -525,6 +525,65 @@ router.post('/location-request/:id', async (req: Request, res: Response) => {
     const r = await answerRequest(db, device, Number(req.params.id), req.body ?? {});
     await logEvent(db, { kind: r.status === 'shared' ? 'location_shared' : 'location_declined', reason: `request ${r.id}`, userId: device.user_id, deviceId: device.id, ip: ipOf(req), userAgent: req.get('User-Agent') || null });
     return res.json({ success: true, data: r });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** Live sharing running now (the page resumes it after a reload). */
+router.get('/location-live', async (req: Request, res: Response) => {
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    const live = await liveFor(db, device.user_id);
+    return res.json({ success: true, data: live ? { id: live.id, liveUntil: live.liveUntil, reason: live.reason } : null });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** A new position while sharing live (about every 10 s). */
+router.post('/location-request/:id/live', async (req: Request, res: Response) => {
+  const tenant: TenantCtx = (req as any).clockTenant;
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    if (limited(`ll:${tenant.tid}:${device.id}`, 20, 60_000)) throw new ClockError(429, 'RATE_LIMITED', 'Too many updates.');
+    return res.json({ success: true, data: await updateLive(db, device, Number(req.params.id), req.body?.position) });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+router.post('/location-request/:id/stop', async (req: Request, res: Response) => {
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    await stopLive(db, device, Number(req.params.id));
+    await logEvent(db, { kind: 'location_live_stopped', reason: `request ${req.params.id}`, userId: device.user_id, deviceId: device.id, ip: ipOf(req), userAgent: req.get('User-Agent') || null });
+    return res.json({ success: true });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+
+/** "Share automatically when the school asks": the person's own switch. */
+router.get('/auto-share', async (req: Request, res: Response) => {
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    return res.json({ success: true, data: { on: await autoShareOf(db, device) } });
+  } catch (err) {
+    return send(res, err);
+  }
+});
+router.post('/auto-share', async (req: Request, res: Response) => {
+  const db = getDb();
+  try {
+    const device = await requireDevice(db, deviceTokenOf(req));
+    const on = await setAutoShare(db, device, req.body?.on);
+    await logEvent(db, { kind: on ? 'auto_share_on' : 'auto_share_off', userId: device.user_id, deviceId: device.id, ip: ipOf(req), userAgent: req.get('User-Agent') || null });
+    return res.json({ success: true, data: { on } });
   } catch (err) {
     return send(res, err);
   }

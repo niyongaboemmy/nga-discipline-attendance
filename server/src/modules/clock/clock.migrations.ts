@@ -168,7 +168,8 @@ export async function migrateStaffClock(db: Database): Promise<void> {
 
   // Is location turned on on the check-in device? The check-in page says so (blocked / off / on).
   const devCols = new Set((await db.all(`PRAGMA table_info(attendance_devices)`)).map((c: any) => c.name));
-  for (const [name, type] of [['location_state', 'TEXT'], ['location_at', 'TEXT']] as Array<[string, string]>) {
+  // auto_share: the person chose "share automatically when the school asks" on their check-in page.
+  for (const [name, type] of [['location_state', 'TEXT'], ['location_at', 'TEXT'], ['auto_share', 'INTEGER NOT NULL DEFAULT 0']] as Array<[string, string]>) {
     if (!devCols.has(name)) await db.run(`ALTER TABLE attendance_devices ADD COLUMN ${name} ${type}`);
   }
 
@@ -194,5 +195,19 @@ export async function migrateStaffClock(db: Database): Promise<void> {
       inside INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_location_requests_user ON staff_location_requests(user_id, created_at);
+    CREATE TABLE IF NOT EXISTS staff_location_trail (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id INTEGER NOT NULL,
+      at TEXT NOT NULL,
+      lat REAL,
+      lng REAL,
+      accuracy_m REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_location_trail_request ON staff_location_trail(request_id, id);
   `);
+  // Live sharing (the person chose "share live for 15 min"): mode + until.
+  const lrCols = new Set((await db.all(`PRAGMA table_info(staff_location_requests)`)).map((c: any) => c.name));
+  for (const [name, type] of [['mode', `TEXT NOT NULL DEFAULT 'once'`], ['live_until', 'TEXT'], ['last_at', 'TEXT']] as Array<[string, string]>) {
+    if (!lrCols.has(name)) await db.run(`ALTER TABLE staff_location_requests ADD COLUMN ${name} ${type}`);
+  }
 }

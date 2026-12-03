@@ -1,17 +1,22 @@
-import { Component, useEffect, useRef, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { Crosshair, ExternalLink, Layers, Maximize2, Minimize2, Minus, Plus } from 'lucide-react';
 import type { MapZone } from '../../api/staffClock';
 
 /**
- * A small read-only map: the school area(s) and one or more points (a check-in, a
- * shared location), each with its precision circle, so anyone sees at a glance
- * whether the phone was at school. OpenStreetMap tiles, like the zone editor.
+ * The staff check-in map (owner request 2026-12-03: "modern, interactive, full
+ * screen, clear satellite view"): the school area(s) and the person's last known
+ * positions (newest first), with
+ *  - Map / Satellite (Esri imagery with street and place labels), remembered;
+ *  - full screen (Esc leaves it), round zoom and re-centre buttons;
+ *  - a pulsing pin for the latest position and its precision circle;
+ *  - a dashed line and distance to the school when a position is outside;
+ *  - one chip per position: tap to fly there; "Open in Google Maps" for directions.
  *
- * The bounds are computed from the coordinates themselves (LatLng.toBounds), never
- * from layer.getBounds(): a circle's getBounds needs the map to have a view first,
- * and calling it too early threw "Cannot read properties of undefined (reading
- * 'layerPointToLatLng')" and blanked the whole page (2026-12-03).
+ * Bounds come from the coordinates (LatLng.toBounds), never from layer.getBounds()
+ * before the map has a view (that blanked the page once, 2026-12-03), and an error
+ * boundary keeps any map problem inside the map.
  */
 export interface MapPoint {
   lat: number;
@@ -23,11 +28,19 @@ export interface MapPoint {
 }
 
 const TONE: Record<MapPoint['tone'], string> = { blue: '#2563eb', amber: '#d97706', green: '#059669', red: '#dc2626' };
-const TILE = { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attribution: '© OpenStreetMap contributors', maxZoom: 19 };
+const BASES = {
+  map: [{ url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attribution: '© OpenStreetMap contributors', maxZoom: 19 }],
+  sat: [
+    { url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attribution: 'Imagery © Esri, Maxar, Earthstar Geographics', maxZoom: 19 },
+    { url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', attribution: 'Labels © Esri', maxZoom: 19 },
+    { url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', attribution: '', maxZoom: 19 },
+  ],
+} as const;
+type Base = keyof typeof BASES;
+const BASE_KEY = 'tendo.clockMap.base';
 const KIGALI: [number, number] = [-1.9441, 30.0619];
 const ok = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
 
-/** The area to show: every zone and point with its radius (pure; no map needed). */
 function mapBounds(zones: MapZone[], points: MapPoint[]): L.LatLngBounds | null {
   let b: L.LatLngBounds | null = null;
   const add = (x: L.LatLngBounds) => { b = b ? b.extend(x) : x; };
@@ -43,41 +56,214 @@ function mapBounds(zones: MapZone[], points: MapPoint[]): L.LatLngBounds | null 
   return b;
 }
 
-function MapInner({ zones, points, height, label }: { zones: MapZone[]; points: MapPoint[]; height: number; label: string }) {
+/** The school point nearest to a position (centre of a circle, nearest corner of an outline). */
+function nearestSchool(zones: MapZone[], p: L.LatLng): L.LatLng | null {
+  let best: L.LatLng | null = null;
+  for (const z of zones) {
+    const cands = z.kind === 'polygon' && z.polygon?.length ? z.polygon.map(([lng, lat]) => L.latLng(lat, lng)) : ok(z.lat) && ok(z.lng) ? [L.latLng(z.lat, z.lng)] : [];
+    for (const c of cands) if (!best || p.distanceTo(c) < p.distanceTo(best)) best = c;
+  }
+  return best;
+}
+
+const pin = (color: string, pulse: boolean) =>
+  L.divIcon({
+    className: 'cm-pin',
+    html: `<span class="cm-pin-wrap">${pulse ? `<span class="cm-pulse" style="background:${color}"></span>` : ''}<span class="cm-dot" style="background:${color}"></span></span>`,
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+  });
+
+interface MapProps {
+  zones: MapZone[];
+  points: MapPoint[];
+  height: number;
+  label: string;
+  /** paths to draw (a live share), each a list of [lat, lng] */
+  trails?: Array<Array<[number, number]>>;
+  /** change it to frame everything again (e.g. another day picked) */
+  fitKey?: string;
+  /** live: keep the newest position in view as it moves */
+  follow?: boolean;
+  /** a side panel shown in full screen (the day picker) */
+  panel?: ReactNode;
+  /** a badge over the map (e.g. "Live now") */
+  badge?: ReactNode;
+}
+
+function MapInner({ zones, points, height, label, trails = [], fitKey = '', follow = false, panel, badge }: MapProps) {
+  const wrap = useRef<HTMLDivElement>(null);
   const el = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const baseLayers = useRef<L.TileLayer[]>([]);
+  const boundsRef = useRef<L.LatLngBounds | null>(null);
+  const overlay = useRef<L.LayerGroup | null>(null);
+  const fitted = useRef<string | null>(null);
+  const [base, setBase] = useState<Base>(() => {
+    try { return localStorage.getItem(BASE_KEY) === 'sat' ? 'sat' : 'map'; } catch { return 'map'; }
+  });
+  const [full, setFull] = useState(false);
+  const [active, setActive] = useState(0);
+
+  const fit = (animate = true) => {
+    const m = mapRef.current;
+    const b = boundsRef.current;
+    if (m && b) m.fitBounds(b.pad(0.2), { maxZoom: 18, animate });
+  };
+
+  // The map and the school area (once per set of zones).
   useEffect(() => {
     if (!el.current) return;
-    const bounds = mapBounds(zones, points);
-    // A view first, so every layer is attached to the map as it is added.
-    const m = L.map(el.current, { zoomControl: true, attributionControl: true, scrollWheelZoom: false }).setView(bounds ? bounds.getCenter() : KIGALI, 16);
-    L.tileLayer(TILE.url, { attribution: TILE.attribution, maxZoom: TILE.maxZoom }).addTo(m);
+    const zb = mapBounds(zones, []);
+    const m = L.map(el.current, { zoomControl: false, attributionControl: true, scrollWheelZoom: false }).setView(zb ? zb.getCenter() : KIGALI, 16);
+    mapRef.current = m;
     for (const z of zones) {
-      const style = { color: '#2563eb', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.12, interactive: false };
-      if (z.kind === 'polygon' && z.polygon?.length) L.polygon(z.polygon.map(([lng, lat]) => [lat, lng] as [number, number]), style).addTo(m);
-      else if (ok(z.lat) && ok(z.lng)) L.circle([z.lat, z.lng], { radius: z.radius ?? 100, ...style }).addTo(m);
+      const style = { color: '#3b82f6', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.14, interactive: false };
+      const shape = z.kind === 'polygon' && z.polygon?.length ? L.polygon(z.polygon.map(([lng, lat]) => [lat, lng] as [number, number]), style) : ok(z.lat) && ok(z.lng) ? L.circle([z.lat, z.lng], { radius: z.radius ?? 100, ...style }) : null;
+      shape?.addTo(m).bindTooltip(z.name || 'School area', { direction: 'center', className: 'cm-zone-label' });
     }
-    for (const p of points) {
-      if (!ok(p.lat) || !ok(p.lng)) continue;
-      const c = TONE[p.tone];
-      L.circle([p.lat, p.lng], { radius: Math.max(5, p.accuracy || 0), color: c, weight: 1, dashArray: '4 4', fillColor: c, fillOpacity: 0.1, interactive: false }).addTo(m);
-      L.circleMarker([p.lat, p.lng], { radius: 7, color: '#fff', weight: 2, fillColor: c, fillOpacity: 1 }).addTo(m).bindTooltip(p.label, { permanent: true, direction: 'right', offset: [10, 0] });
-    }
-    if (bounds) m.fitBounds(bounds.pad(0.2), { maxZoom: 18 });
-    // The map often mounts inside an opening sheet: measure again once it has its size.
-    const t = window.setTimeout(() => {
-      try {
-        m.invalidateSize();
-        if (bounds) m.fitBounds(bounds.pad(0.2), { maxZoom: 18 });
-      } catch (err) {
-        console.error('[clock map]', err); // a timer error is outside React's boundary: never let it escape
-      }
-    }, 250);
+    overlay.current = L.layerGroup().addTo(m);
+    fitted.current = null;
+    const t = window.setTimeout(() => { try { m.invalidateSize(); } catch (err) { console.error('[clock map]', err); } }, 250);
     return () => {
       window.clearTimeout(t);
       m.remove();
+      mapRef.current = null;
+      overlay.current = null;
+      baseLayers.current = [];
     };
-  }, [zones, points]);
-  return <div ref={el} className="cm-map" style={{ height }} role="img" aria-label={label} />;
+  }, [zones]);
+
+  // The positions and paths: redrawn in place (live updates never rebuild the map).
+  useEffect(() => {
+    const m = mapRef.current;
+    const g = overlay.current;
+    if (!m || !g) return;
+    g.clearLayers();
+    for (const tr of trails) {
+      const pts = tr.filter(([a, b]) => ok(a) && ok(b));
+      if (pts.length > 1) {
+        L.polyline(pts, { color: '#ffffff', weight: 7, opacity: 0.7, interactive: false }).addTo(g);
+        L.polyline(pts, { color: '#2563eb', weight: 4, opacity: 0.95, interactive: false }).addTo(g);
+      }
+    }
+    points.forEach((p, n) => {
+      if (!ok(p.lat) || !ok(p.lng)) return;
+      const c = TONE[p.tone];
+      L.circle([p.lat, p.lng], { radius: Math.max(5, p.accuracy || 0), color: c, weight: 1.5, dashArray: '5 5', fillColor: c, fillOpacity: 0.12, interactive: false }).addTo(g);
+      L.marker([p.lat, p.lng], { icon: pin(c, n === 0), zIndexOffset: n === 0 ? 1000 : 0, keyboard: false })
+        .addTo(g)
+        .bindTooltip(p.label, { permanent: n === 0, direction: 'right', offset: [12, 0], className: 'cm-tip' });
+      // Outside the school area: how far, on a dashed line to the nearest school point.
+      if (n === 0 && (p.tone === 'amber' || p.tone === 'red')) {
+        const here = L.latLng(p.lat, p.lng);
+        const school = nearestSchool(zones, here);
+        if (school) {
+          const metres = Math.round(here.distanceTo(school));
+          L.polyline([here, school], { color: c, weight: 2, dashArray: '6 6', interactive: false }).addTo(g)
+            .bindTooltip(metres >= 1000 ? `${(metres / 1000).toFixed(1)} km to school` : `${metres} m to school`, { permanent: true, direction: 'center', className: 'cm-tip' });
+        }
+      }
+    });
+    const bounds = mapBounds(zones, points);
+    boundsRef.current = bounds;
+    try {
+      if (fitted.current !== fitKey) {
+        fitted.current = fitKey;
+        if (bounds) m.fitBounds(bounds.pad(0.2), { maxZoom: 18, animate: false });
+      } else if (follow && points[0] && ok(points[0].lat)) {
+        m.panTo([points[0].lat, points[0].lng], { animate: true });
+      }
+    } catch (err) { console.error('[clock map]', err); }
+  }, [zones, points, trails, fitKey, follow]);
+
+  // Map or satellite (with labels), remembered on this browser.
+  useEffect(() => {
+    const m = mapRef.current;
+    if (!m) return;
+    for (const l of baseLayers.current) l.remove();
+    baseLayers.current = BASES[base].map((b) => L.tileLayer(b.url, { attribution: b.attribution, maxZoom: b.maxZoom }).addTo(m));
+    baseLayers.current.forEach((l) => l.bringToBack());
+    try { localStorage.setItem(BASE_KEY, base); } catch { /* private mode */ }
+  }, [base, zones]);
+
+  // Full screen: the browser's own when it can, else a full-window layer.
+  useEffect(() => {
+    const onChange = () => setFull(document.fullscreenElement === wrap.current);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+  useEffect(() => {
+    const m = mapRef.current;
+    if (!m) return;
+    if (full) m.scrollWheelZoom.enable(); else m.scrollWheelZoom.disable();
+    const t = window.setTimeout(() => {
+      try {
+        m.invalidateSize();
+        const b = boundsRef.current;
+        if (b) m.fitBounds(b.pad(0.2), { maxZoom: 18, animate: false });
+      } catch (err) { console.error('[clock map]', err); }
+    }, 120);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && full && !document.fullscreenElement) setFull(false); };
+    document.addEventListener('keydown', onKey);
+    return () => { window.clearTimeout(t); document.removeEventListener('keydown', onKey); };
+  }, [full]);
+  const toggleFull = async () => {
+    const w = wrap.current;
+    if (!w) return;
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (w.requestFullscreen && !full) await w.requestFullscreen();
+      else setFull((f) => !f);
+    } catch {
+      setFull((f) => !f);
+    }
+  };
+
+  const fly = (i: number) => {
+    const p = points[i];
+    const m = mapRef.current;
+    if (!p || !m) return;
+    setActive(i);
+    m.flyTo([p.lat, p.lng], Math.max(m.getZoom(), 18), { duration: 0.8 });
+  };
+  const current = points[active] ?? points[0];
+
+  return (
+    <div ref={wrap} className={`cm-wrap${full ? ' cm-full' : ''}`} style={full ? undefined : { height }}>
+      <div ref={el} className="cm-map" role="img" aria-label={label} />
+      {badge && <div className="cm-badge">{badge}</div>}
+      {full && panel && <div className="cm-panel">{panel}</div>}
+      <div className="cm-tools">
+        <div className="cm-seg" role="group" aria-label="Map style">
+          <button type="button" aria-pressed={base === 'map'} onClick={() => setBase('map')}>Map</button>
+          <button type="button" aria-pressed={base === 'sat'} onClick={() => setBase('sat')}><Layers size={13} />Satellite</button>
+        </div>
+        <button type="button" className="cm-btn" onClick={() => void toggleFull()} aria-label={full ? 'Leave full screen' : 'Full screen'} title={full ? 'Leave full screen (Esc)' : 'Full screen'} data-testid="map-fullscreen">
+          {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+        </button>
+      </div>
+      <div className="cm-zoom">
+        <button type="button" className="cm-btn" onClick={() => mapRef.current?.zoomIn()} aria-label="Zoom in"><Plus size={16} /></button>
+        <button type="button" className="cm-btn" onClick={() => mapRef.current?.zoomOut()} aria-label="Zoom out"><Minus size={16} /></button>
+        <button type="button" className="cm-btn" onClick={() => fit()} aria-label="Show everything" title="Show everything"><Crosshair size={16} /></button>
+      </div>
+      {points.length > 0 && (
+        <div className="cm-chips">
+          {points.map((p, i) => (
+            <button key={`${p.label}-${i}`} type="button" className="cm-chip" aria-pressed={i === active} onClick={() => fly(i)}>
+              <i style={{ background: TONE[p.tone] }} />{p.label}
+            </button>
+          ))}
+          {current && (
+            <a className="cm-chip cm-chip-link" href={`https://www.google.com/maps/search/?api=1&query=${current.lat},${current.lng}`} target="_blank" rel="noopener noreferrer">
+              <ExternalLink size={13} />Open in Google Maps
+            </a>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** A map problem must never blank the page: it only replaces the map with a note. */
@@ -91,16 +277,17 @@ class MapBoundary extends Component<{ height: number; children: ReactNode }, { f
   }
   render() {
     if (this.state.failed) {
-      return <div className="cm-map" style={{ height: this.props.height, display: 'grid', placeItems: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>The map could not be shown.</div>;
+      return <div className="cm-wrap" style={{ height: this.props.height, display: 'grid', placeItems: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>The map could not be shown.</div>;
     }
     return this.props.children;
   }
 }
 
-export function ClockMap({ zones, points, height = 220, label }: { zones: MapZone[]; points: MapPoint[]; height?: number; label: string }) {
+export function ClockMap(props: Omit<MapProps, 'height'> & { height?: number }) {
+  const height = props.height ?? 260;
   return (
     <MapBoundary height={height}>
-      <MapInner zones={zones} points={points} height={height} label={label} />
+      <MapInner {...props} height={height} />
     </MapBoundary>
   );
 }
