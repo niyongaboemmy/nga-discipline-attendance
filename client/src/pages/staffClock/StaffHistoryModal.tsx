@@ -49,7 +49,7 @@ export const StaffHistoryModal: React.FC<{
   /** open with this day picked (a missed check-out, for instance) */
   initialDate?: string;
   /** open on the working hours instead of the history */
-  initialTab?: 'history' | 'hours';
+  initialTab?: 'history' | 'hours' | 'device';
   /** the person's hours were changed: lists behind this window are out of date */
   onChanged?: () => void;
 }> = ({ personId, name, role, onClose, list, onNav, instant, initialTab, initialDate, onChanged }) => {

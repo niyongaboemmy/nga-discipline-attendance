@@ -11,8 +11,10 @@ import { useEventStream } from '../../hooks/useEventStream';
 import { UserAvatar } from '../../components/common/UserAvatar';
 import { ErrorState } from '../../components/common/ErrorState';
 import { StaffHistoryModal } from './StaffHistoryModal';
+import { LocationChip } from './LocationChip';
+import '../../styles/staffChecks.css';
 import { AskLocationDialog, CheckReviewSheet, IssueList } from './QuickFix';
-import type { PersonIssue } from '../../api/staffClock';
+import type { LocationStatus, PersonIssue } from '../../api/staffClock';
 import { agoText, gateHeadline, gateModel, hhmm, toMin, type GateCheck, type GateKind, type GateMode, type GateWaiting } from './gate';
 
 /**
@@ -78,10 +80,12 @@ export const StaffClockGate: React.FC = () => {
   const [sent, setSent] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState<string | null>(null);
   const [sheet, setSheet] = useState<Sheet>(null);
-  const [person, setPerson] = useState<{ id: string; name: string } | null>(null);
+  const [person, setPerson] = useState<{ id: string; name: string; tab?: 'device' } | null>(null);
   /** quick fixes: one person's problems, everyone's problems, a check to look at, a location to ask */
   const [fixFor, setFixFor] = useState<{ id: string; name: string } | null>(null);
   const [fixAll, setFixAll] = useState(false);
+  const [locOpen, setLocOpen] = useState(false);
+  const [locPick, setLocPick] = useState<'all' | 'live' | 'on' | 'off'>('all');
   const [look, setLook] = useState<number | null>(null);
   const [askFor, setAskFor] = useState<{ id: string; name: string } | null>(null);
   const [sound, setSound] = useState(() => { try { return localStorage.getItem(SOUND_KEY) === '1'; } catch { return false; } });
@@ -147,6 +151,25 @@ export const StaffClockGate: React.FC = () => {
     }
     return m;
   }, [ov]);
+  /** today's location status per person (server locationStatus.ts) */
+  const locBy = useMemo(() => {
+    const m = new Map<string, LocationStatus>();
+    for (const r of ov?.rows ?? []) if (r.location) m.set(r.userId, r.location);
+    return m;
+  }, [ov]);
+  const liveNow = useMemo(() => (ov?.rows ?? []).filter((r) => r.location?.state === 'live'), [ov]);
+  /** everyone with a known location, live first, then on, then off / blocked, then not known */
+  const locRows = useMemo(() => {
+    const rank = { live: 0, on: 1, blocked: 2, off: 3, unknown: 4 } as const;
+    return (ov?.rows ?? []).filter((r) => r.location && r.status !== 'day_off')
+      .sort((a, b) => rank[a.location!.state] - rank[b.location!.state] || (b.location!.at ?? '').localeCompare(a.location!.at ?? '') || a.name.localeCompare(b.name));
+  }, [ov]);
+  const locCount = (k: 'live' | 'on' | 'off') => locRows.filter((r) => (k === 'off' ? r.location!.state === 'off' || r.location!.state === 'blocked' : r.location!.state === k)).length;
+  const locShown = locPick === 'all' ? locRows : locRows.filter((r) => (locPick === 'off' ? r.location!.state === 'off' || r.location!.state === 'blocked' : r.location!.state === locPick));
+  const locChip = (id: string, name: string) => {
+    const st = locBy.get(id);
+    return st ? <LocationChip status={st} now={now} compact onClick={() => setPerson({ id, name, tab: 'device' })} testId="gate-location" /> : null;
+  };
   const head = model ? gateHeadline(model) : null;
   const key = (id: string) => `${mode}:${id}`;
   const toRemind = model ? model.remindIds.filter((id) => !sent.has(key(id))) : [];
@@ -217,6 +240,7 @@ export const StaffClockGate: React.FC = () => {
     { key: 'check', dot: 'amber', label: 'To check', n: model.checks.length, on: feed === 'check', open: pickFeed('check') },
     { key: 'off', dot: 'muted', label: 'Day off today', n: model.dayOff, on: showOff, open: () => { if (showOff) { setFilter('all'); setTab('wait'); } else openOff(); } },
     { key: 'fix', dot: 'amber', label: 'Need a fix', n: issuesBy.size, on: fixAll, open: () => setFixAll(true) },
+    ...(locRows.length ? [{ key: 'loc', dot: liveNow.length ? 'live' : 'blue', label: liveNow.length ? `Location · ${liveNow.length} live` : 'Location on', n: locRows.filter((r) => r.location!.state === 'live' || r.location!.state === 'on').length, on: locOpen, open: () => { setLocPick(liveNow.length ? 'live' : 'all'); setLocOpen(true); } }] : []),
   ] : [];
   const feedTitle = feed === 'ok' ? (mode === 'in' ? 'Arrived on time' : 'Left on time') : feed === 'warn' ? (mode === 'in' ? 'Arrived late' : 'Left early') : feed === 'check' ? 'To check' : words.eventsTitle;
   const clock = hhmm(nowMin);
@@ -264,6 +288,7 @@ export const StaffClockGate: React.FC = () => {
                   <span><b>{model.waiting.length}</b> {mode === 'in' ? 'expected' : 'inside'}</span>
                   <span data-warn={model.counts.late > 0 || undefined}><b>{model.counts.late}</b> {mode === 'in' ? 'late' : 'over'}</span>
                   <button type="button" onClick={openOff} aria-label={`${model.dayOff} on a day off today. Show the list`}><b>{model.dayOff}</b> off</button>
+                  {liveNow.length > 0 && <button type="button" data-live onClick={() => setPerson({ id: liveNow[0].userId, name: liveNow[0].name, tab: 'device' })} aria-label={`${liveNow.length} sharing their location live. Open the map`} data-testid="gate-live-count"><b>{liveNow.length}</b> sharing live</button>}
                 </p>
               </div>
             </div>
@@ -325,6 +350,7 @@ export const StaffClockGate: React.FC = () => {
                       const top = issuesBy.get(w.userId)!.issues.find((i) => i.severity !== 'info')!;
                       return <button type="button" className="qf-chip" data-sev={top.severity} onClick={() => setFixFor({ id: w.userId, name: w.name })} data-testid="gate-issue">{top.title}</button>;
                     })()}
+                    {locChip(w.userId, w.name)}
                     {w.canRemind && (done
                       ? <span className="gt-sent" aria-label="Reminded"><Check size={18} /></span>
                       : <button type="button" className="gt-bell" aria-label={`Remind ${w.name} to check ${mode}`} disabled={!!busy} onClick={() => void remind([w.userId], w.userId)}><BellRing size={19} /><span>Remind</span></button>)}
@@ -361,15 +387,18 @@ export const StaffClockGate: React.FC = () => {
               <div className="gt-events" data-testid="gate-events">
                 {feed !== 'check' && events.length === 0 && <p className="gt-empty">{feed === 'all' ? words.emptyEvents : 'Nobody in this group.'}</p>}
                 {events.map((e, i) => (
-                  <button key={e.userId} type="button" className="gt-event" data-new={(feed === 'all' && i === 0 && e.ago <= 2) || undefined} data-warn={e.warn || undefined} onClick={() => setPerson({ id: e.userId, name: e.name })} aria-label={`${e.name}, ${e.at}, ${e.tag}. Open history`}>
-                    <b className="gt-event-at sc-num">{e.at}</b>
-                    <UserAvatar decorative userId={e.userId} name={e.name} px={40} className="gt-av gt-av-sm" />
-                    <span className="gt-row-text">
-                      <b>{e.name}</b>
-                      <small>{agoText(e.ago)} · {e.card ? <><CreditCard size={13} aria-hidden /> staff card</> : 'phone'}{e.needsReview ? ' · to check' : ''}</small>
-                    </span>
-                    <span className="gt-tag">{e.tag}</span>
-                  </button>
+<div key={e.userId} className="gt-event-row">
+                                      <button type="button" className="gt-event" data-new={(feed === 'all' && i === 0 && e.ago <= 2) || undefined} data-warn={e.warn || undefined} onClick={() => setPerson({ id: e.userId, name: e.name })} aria-label={`${e.name}, ${e.at}, ${e.tag}. Open history`}>
+                      <b className="gt-event-at sc-num">{e.at}</b>
+                      <UserAvatar decorative userId={e.userId} name={e.name} px={40} className="gt-av gt-av-sm" />
+                      <span className="gt-row-text">
+                        <b>{e.name}</b>
+                        <small>{agoText(e.ago)} · {e.card ? <><CreditCard size={13} aria-hidden /> staff card</> : 'phone'}{e.needsReview ? ' · to check' : ''}</small>
+                      </span>
+                      <span className="gt-tag">{e.tag}</span>
+                    </button>
+                    {locChip(e.userId, e.name)}
+                  </div>
                 ))}
               </div>
             </div>
@@ -411,6 +440,37 @@ export const StaffClockGate: React.FC = () => {
         </div>
       )}
 
+      {locOpen && (
+        <div className="sc-sheet-back" onClick={() => setLocOpen(false)}>
+          <aside className="sc-sheet cr-sheet" role="dialog" aria-modal="true" aria-label="Everyone's location" onClick={(e) => e.stopPropagation()} data-testid="gate-location-sheet">
+            <header className="sc-sheet-head">
+              <div>
+                <h2>Location <span className="sc-sheet-count">{locRows.length}</span></h2>
+                <p>Whose location is on right now. Tap a person to open the map.</p>
+              </div>
+              <button type="button" className="sc-btn sc-btn-sm" onClick={() => setLocOpen(false)} aria-label="Close"><X size={16} /></button>
+            </header>
+            <div className="cr-body">
+              <div className="qd-chips" role="group" aria-label="Show">
+                {([['all', `All ${locRows.length}`], ['live', `Live ${locCount('live')}`], ['on', `On ${locCount('on')}`], ['off', `Off ${locCount('off')}`]] as const).map(([k, label]) => (
+                  <button key={k} type="button" className="qd-chip" aria-pressed={locPick === k} onClick={() => setLocPick(k)}>{label}</button>
+                ))}
+              </div>
+              <div className="lc-list">
+                {locShown.map((r) => (
+                  <button key={r.userId} type="button" className="lc-row" data-state={r.location!.state} onClick={() => { setLocOpen(false); setPerson({ id: r.userId, name: r.name, tab: 'device' }); }} data-testid="gate-location-row">
+                    <UserAvatar decorative userId={r.userId} name={r.name} px={40} className="gt-av gt-av-sm" />
+                    <span className="gt-row-text"><b>{r.name}</b><small className="sc-num">{r.checkIn ? `In ${r.checkIn.slice(0, 5)}` : 'Not checked in'}{r.checkOut ? ` · out ${r.checkOut.slice(0, 5)}` : ''}</small></span>
+                    <LocationChip status={r.location!} now={now} />
+                    <ChevronRight size={16} aria-hidden />
+                  </button>
+                ))}
+                {locShown.length === 0 && <p className="gt-empty">Nobody in this group.</p>}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
       {(fixFor || fixAll) && (
         <div className="sc-sheet-back" onClick={() => { setFixFor(null); setFixAll(false); }}>
           <aside className="sc-sheet cr-sheet" role="dialog" aria-modal="true" aria-label={fixFor ? `Fix ${fixFor.name}'s check-in` : 'People who need a fix'} onClick={(e) => e.stopPropagation()} data-testid="gate-fix-sheet">
@@ -442,7 +502,7 @@ export const StaffClockGate: React.FC = () => {
       {askFor && <AskLocationDialog person={askFor} onClose={() => setAskFor(null)} onSent={() => void load()} />}
 
       {person && (
-        <StaffHistoryModal key={person.id} personId={person.id} name={person.name}
+        <StaffHistoryModal key={`${person.id}:${person.tab ?? ''}`} personId={person.id} name={person.name} initialTab={person.tab}
           list={model ? [...model.waiting, ...model.events, ...model.off].map((p) => ({ id: p.userId, name: p.name })).filter((p, i, a) => a.findIndex((x) => x.id === p.id) === i) : []}
           onNav={(p) => setPerson({ id: p.id, name: p.name })} onClose={() => setPerson(null)} onChanged={() => void load()} />
       )}

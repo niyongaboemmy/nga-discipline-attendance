@@ -1090,6 +1090,9 @@ describe('plain-language checks, check-in device and asking for a location', () 
     await tap('nga', phone, INSIDE);
     h = await request(app).get('/api/staff/clock/people/802/history').set(authHeader(adminToken));
     expect(h.body.data.device.location_state).toBe('on');
+    expect(h.body.data.locationStatus).toMatchObject({ state: 'on' });
+    const ovRow = (await request(app).get('/api/staff/clock/overview').set(authHeader(adminToken))).body.data.rows.find((x: any) => x.userId === '802');
+    expect(ovRow.location).toMatchObject({ state: 'on' });
     // Their last known position shows without asking: the check-in, inside the school area.
     expect(h.body.data.lastKnown[0]).toMatchObject({ kind: 'check_in', inside: true, lat: INSIDE.lat, lng: INSIDE.lng });
   });

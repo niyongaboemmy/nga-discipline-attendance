@@ -15,6 +15,7 @@ import { haversine, polygonFromZone, validCidrList } from './geofence.js';
 import { FLAG_INFO, flagDetails } from './flagInfo.js';
 import { createLocationRequest, dayPositions, daysWithPositions, latestRequest, liveFor } from './locationRequests.js';
 import { personIssues, type IssueFacts } from './personIssues.js';
+import { locationStatusOf } from './locationStatus.js';
 import { createPairing, readPairing } from './pairing.js';
 import { buildReport, reportStaff } from './clockReport.js';
 import { buildPeriod, presetRange, previousRange, type PeriodPreset, type PeriodRecord } from './clockReports.js';
@@ -240,7 +241,7 @@ router.delete('/zones/:id', authorizePermission('STAFF_ATTENDANCE_ZONES_MANAGE')
 // ---------------------------------------------------------------------------
 
 const DEVICE_COLS = `id, user_id, user_name, google_email, form_factor, label, browser, os, model, status, registered_at,
-  approved_at, approved_by, last_used_at, revoked_at, revoked_by, revoke_reason, ip_last, location_state, location_at`;
+  approved_at, approved_by, last_used_at, revoked_at, revoked_by, revoke_reason, ip_last, location_state, location_at, auto_share`;
 
 /**
  * The facts personIssues() needs, read once for everyone (or one person): waiting
@@ -498,6 +499,20 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
     try { withReminders = new Set((await db.all<any[]>(`SELECT DISTINCT user_id FROM staff_clock_push`)).map((x) => String(x.user_id))); } catch { /* older file */ }
     // Today only: problems that stop someone checking in, with their quick fixes.
     const factsOf = date === today ? await issueFactsLoader(db, today) : null;
+    // Today only: each person's location status (live, on, blocked, off, not known).
+    const liveBy = new Map<string, { lastAt: string | null; liveUntil: string | null }>();
+    const sharedBy = new Map<string, string>();
+    if (date === today) {
+      try {
+        const nowIso = new Date(clockNow()).toISOString();
+        for (const r of await db.all<any[]>(`SELECT user_id, last_at, answered_at, live_until FROM staff_location_requests WHERE status = 'shared' AND mode = 'live' AND live_until > ?`, nowIso)) {
+          liveBy.set(String(r.user_id), { lastAt: r.last_at ?? r.answered_at, liveUntil: r.live_until });
+        }
+        for (const r of await db.all<any[]>(`SELECT user_id, MAX(COALESCE(last_at, answered_at)) AS at FROM staff_location_requests WHERE status = 'shared' AND lat IS NOT NULL AND substr(answered_at, 1, 10) = ? GROUP BY user_id`, today)) {
+          sharedBy.set(String(r.user_id), r.at);
+        }
+      } catch { /* older file */ }
+    }
     const rows = [...people.values()].map((p) => {
       const r = recordByUser.get(p.id);
       const d = activeByUser.get(p.id);
@@ -526,6 +541,15 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
         needsReview: r ? needsReview(r.flags, r.review_state) : false,
         reviewState: r?.review_state ?? null,
         issues: factsOf ? personIssues(factsOf(p.id, d ?? null, r ?? null, expected(p.id))) : [],
+        location: date === today ? locationStatusOf({
+          device: d ? { location_state: d.location_state ?? null, location_at: d.location_at ?? null, auto_share: d.auto_share } : null,
+          positions: [
+            ...(r?.in_lat != null ? [{ kind: 'check_in' as const, at: r.clock_in }] : []),
+            ...(r?.out_lat != null ? [{ kind: 'check_out' as const, at: r.clock_out }] : []),
+            ...(sharedBy.has(p.id) ? [{ kind: 'shared' as const, at: sharedBy.get(p.id)! }] : []),
+          ],
+          live: liveBy.get(p.id) ?? null,
+        }) : null,
       };
     });
     rows.sort((a, b) => (a.checkIn ?? '99') .localeCompare(b.checkIn ?? '99') || a.name.localeCompare(b.name));
@@ -907,6 +931,22 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
         })(),
         locationRequest: await latestRequest(db, id),
         live: await liveFor(db, id),
+        locationStatus: await (async () => {
+          const dev = await db.get<any>(`SELECT location_state, location_at, auto_share FROM attendance_devices WHERE user_id = ? AND status = 'active' ORDER BY registered_at DESC LIMIT 1`, id);
+          const day = schoolDateString(new Date(clockNow()));
+          const rec = await db.get<any>(`SELECT clock_in, clock_out, in_lat, out_lat FROM staff_attendance WHERE staff_id = ? AND date >= ? AND (in_lat IS NOT NULL OR out_lat IS NOT NULL) ORDER BY date DESC LIMIT 1`, id, addDays(day, -7));
+          const shared = await db.get<any>(`SELECT COALESCE(last_at, answered_at) AS at FROM staff_location_requests WHERE user_id = ? AND status = 'shared' AND lat IS NOT NULL ORDER BY id DESC LIMIT 1`, id).catch(() => undefined);
+          const live = await liveFor(db, id);
+          return locationStatusOf({
+            device: dev ?? null,
+            positions: [
+              ...(rec?.in_lat != null ? [{ kind: 'check_in' as const, at: rec.clock_in }] : []),
+              ...(rec?.out_lat != null ? [{ kind: 'check_out' as const, at: rec.clock_out }] : []),
+              ...(shared?.at ? [{ kind: 'shared' as const, at: shared.at }] : []),
+            ],
+            live: live ? { lastAt: live.lastAt, liveUntil: live.liveUntil } : null,
+          });
+        })(),
         // Where their phone last was: positions the school already has (check-in, check-out,
         // a shared location) from the last 7 days, newest first. Shown without asking;
         // a fresh position still needs "Ask for location". Blanked after the retention period.

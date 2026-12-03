@@ -285,3 +285,6 @@
 .gt-clear { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px 0 14px; border-radius: 999px; border: 0; background: var(--g-ink); color: var(--g-bg); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .gt-checks[hidden] { display: none; }
 @media (min-width: 900px) { .gt-checks[data-only] .gt-empty-check { display: flex; } }
+.gt-counts i[data-dot="live"] { background: #059669; animation: gt-live-dot 1.6s ease-in-out infinite; }
+@keyframes gt-live-dot { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .gt-counts i[data-dot="live"] { animation: none; } }
