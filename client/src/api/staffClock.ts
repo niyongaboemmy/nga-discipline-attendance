@@ -78,7 +78,18 @@ export interface PersonIssue {
   deviceId?: number; recordId?: number; claim?: { date: string; time: string };
 }
 
+/** server locationStatus.ts: one answer to "is their location on?" */
+export interface LocationStatus {
+  state: 'live' | 'on' | 'blocked' | 'off' | 'unknown';
+  at: string | null;
+  source: 'live' | 'phone' | 'check_in' | 'check_out' | 'shared' | null;
+  liveUntil: string | null;
+  autoShare: boolean;
+}
+
 export interface OverviewRow {
+  /** today only: is their location on, live or off */
+  location?: LocationStatus | null;
   /** today's problems with their quick fixes */
   issues?: PersonIssue[];
   recordId: number | null;
@@ -248,6 +259,7 @@ export interface PersonHistory {
   locationRequest?: LocationRequest | null;
   /** live sharing running now, with its path */
   live?: LiveShare | null;
+  locationStatus?: LocationStatus;
   /** where their phone last was (check-in, check-out, shared), newest first; last 7 days */
   lastKnown?: Array<{ kind: 'check_in' | 'check_out' | 'shared'; at: string; lat: number; lng: number; accuracy: number; inside: boolean | null; distance: number | null }>;
   link?: string;

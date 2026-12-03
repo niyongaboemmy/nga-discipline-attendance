@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Radio } from 'lucide-react';
-import { staffClockApi, type DayLocations, type DayPosition } from '../../api/staffClock';
+import { staffClockApi, type DayLocations, type DayPosition, type LocationStatus } from '../../api/staffClock';
+import { LocationChip } from './LocationChip';
 import { Skeleton } from '../../components/common/Skeleton';
 import { ClockMap, type MapPoint } from './ClockMap';
 
@@ -22,7 +23,9 @@ const dayWord = (d: string, today: string) =>
 const where = (p: { inside: boolean | null; distance: number | null }) =>
   p.inside === true ? 'inside the school area' : p.inside === false ? (p.distance != null ? `${p.distance >= 1000 ? `${(p.distance / 1000).toFixed(1)} km` : `${Math.round(p.distance)} m`} from school` : 'outside the school area') : '';
 
-export function PersonLocations({ personId, name, watching = false, onLive }: { personId: string; name: string; watching?: boolean; onLive?: (live: boolean) => void }) {
+export function PersonLocations({ personId, name, watching = false, onLive, status }: { personId: string; name: string; watching?: boolean; onLive?: (live: boolean) => void; status?: LocationStatus | null }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = window.setInterval(() => setNow(Date.now()), 30_000); return () => window.clearInterval(t); }, []);
   const [date, setDate] = useState<string | null>(null);
   const [data, setData] = useState<DayLocations | null>(null);
   const [failed, setFailed] = useState(false);
@@ -126,7 +129,9 @@ export function PersonLocations({ personId, name, watching = false, onLive }: { 
         height={300}
         label={`Map: ${first}'s positions on ${dayWord(cur, data.today)}`}
         panel={panel}
-        badge={live ? <span className="cm-live"><Radio size={13} /> Live now · until {hm(live.liveUntil)}</span> : undefined}
+        badge={live
+          ? <span className="cm-live" data-testid="map-location-status"><Radio size={13} /> Live now · until {hm(live.liveUntil)}</span>
+          : status ? <LocationChip status={status.state === 'live' ? { ...status, state: 'on' } : status} now={now} testId="map-location-status" /> : undefined}
       />
     </div>
   );

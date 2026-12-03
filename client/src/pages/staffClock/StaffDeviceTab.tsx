@@ -4,6 +4,8 @@ import { ApiError } from '../../api/client';
 import { staffClockApi, type PersonHistory } from '../../api/staffClock';
 import { useToast } from '../../context/ToastContext';
 import { PersonLocations } from './PersonLocations';
+import { LocationChip } from './LocationChip';
+import { locationSentence } from './locationWords';
 import { AskLocationDialog, CheckReviewSheet, IssueList } from './QuickFix';
 import { Spinner } from './StaffClockHeader';
 
@@ -43,15 +45,10 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
   // Status of their location, and whether a request or live sharing is running (the map follows it).
   const [isLive, setIsLive] = useState(false);
   const [openedAt] = useState(() => Date.now());
-  const known = data.lastKnown ?? [];
-  const lastSeen = [known[0]?.at, d?.location_at].filter(Boolean).sort().reverse()[0] ?? null;
-  const ago = (iso: string | null) => {
-    if (!iso) return '';
-    const min = Math.round((openedAt - new Date(iso).getTime()) / 60000);
-    return min < 1 ? 'just now' : min < 60 ? `${min} min ago` : min < 24 * 60 ? `${Math.round(min / 60)} h ago` : day(iso);
-  };
-  const locOff = d?.location_state === 'blocked' || d?.location_state === 'off' || d?.location_state === 'unavailable';
-  const status = isLive ? { tone: 'green', word: 'Live now' } : d?.location_state === 'on' ? { tone: 'green', word: 'Location on' } : d?.location_state === 'blocked' ? { tone: 'red', word: 'Location blocked' } : locOff ? { tone: 'amber', word: 'Location off or not found' } : { tone: 'gray', word: 'Location not known yet' };
+  // The server's one answer (locationStatus.ts); the map's own live polling can only make it "live".
+  const base = data.locationStatus ?? { state: 'unknown' as const, at: null, source: null, liveUntil: null, autoShare: !!d?.auto_share };
+  const locStatus = isLive && base.state !== 'live' ? { ...base, state: 'live' as const } : !isLive && base.state === 'live' ? { ...base, state: 'on' as const } : base;
+  const locOff = locStatus.state === 'blocked' || locStatus.state === 'off';
   const ctx = {
     person: { id: data.person.id, name: data.person.name },
     link: data.link ?? null,
@@ -75,8 +72,7 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
     }
   };
 
-  const loc = d?.location_state;
-  const locText = loc === 'on' ? `Working${d?.location_at ? ` (${day(d.location_at)} ${time(d.location_at)})` : ''}` : loc === 'blocked' ? 'Blocked on the phone' : loc === 'off' || loc === 'unavailable' ? 'Could not be found' : 'Not known yet';
+  const locText = locStatus.state === 'live' ? 'Sharing live' : locStatus.state === 'on' ? `Working${locStatus.at ? ` (${day(locStatus.at)} ${time(locStatus.at)})` : ''}` : locStatus.state === 'blocked' ? 'Blocked on the phone' : locStatus.state === 'off' ? 'Could not be found' : 'Not known yet';
 
   return (
     <div className="dv" data-testid="staff-device">
@@ -110,15 +106,15 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
 
       {d && (
         <div className="pl-status" data-testid="location-status">
-          <span className="pl-pill" data-tone={status.tone}><i />{status.word}</span>
+          <LocationChip status={locStatus} now={openedAt} />
           <small>
-            {lastSeen ? `Last position ${ago(lastSeen)}` : 'No position yet'}
+            {locationSentence(locStatus, openedAt).split(' · ').slice(1).join(' · ') || 'No position yet'}
             {' · '}
             {d.auto_share ? 'Shares automatically when the school asks' : 'Asks each time before sharing'}
           </small>
         </div>
       )}
-      {d && <PersonLocations personId={data.person.id} name={data.person.name} watching={lr?.status === 'pending'} onLive={setIsLive} />}
+      {d && <PersonLocations personId={data.person.id} name={data.person.name} watching={lr?.status === 'pending'} onLive={setIsLive} status={locStatus} />}
 
 
       <h3 className="dv-h">{issues.some((i) => i.severity !== 'info') ? 'Things to sort out' : issues.length ? 'Just so you know' : 'All good'}</h3>
