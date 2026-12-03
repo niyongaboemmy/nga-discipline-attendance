@@ -502,6 +502,7 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
     // Today only: each person's location status (live, on, blocked, off, not known).
     const liveBy = new Map<string, { lastAt: string | null; liveUntil: string | null }>();
     const sharedBy = new Map<string, string>();
+    const liveEndedBy = new Map<string, string>();
     if (date === today) {
       try {
         const nowIso = new Date(clockNow()).toISOString();
@@ -510,6 +511,9 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
         }
         for (const r of await db.all<any[]>(`SELECT user_id, MAX(COALESCE(last_at, answered_at)) AS at FROM staff_location_requests WHERE status = 'shared' AND lat IS NOT NULL AND substr(answered_at, 1, 10) = ? GROUP BY user_id`, today)) {
           sharedBy.set(String(r.user_id), r.at);
+        }
+        for (const r of await db.all<any[]>(`SELECT user_id, MAX(live_until) AS ended FROM staff_location_requests WHERE status = 'shared' AND mode = 'live' AND live_until <= ? AND substr(answered_at, 1, 10) = ? GROUP BY user_id`, nowIso, today)) {
+          liveEndedBy.set(String(r.user_id), r.ended);
         }
       } catch { /* older file */ }
     }
@@ -549,6 +553,7 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
             ...(sharedBy.has(p.id) ? [{ kind: 'shared' as const, at: sharedBy.get(p.id)! }] : []),
           ],
           live: liveBy.get(p.id) ?? null,
+          liveEndedAt: liveEndedBy.get(p.id) ?? null,
         }) : null,
       };
     });
@@ -937,7 +942,9 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
           const rec = await db.get<any>(`SELECT clock_in, clock_out, in_lat, out_lat FROM staff_attendance WHERE staff_id = ? AND date >= ? AND (in_lat IS NOT NULL OR out_lat IS NOT NULL) ORDER BY date DESC LIMIT 1`, id, addDays(day, -7));
           const shared = await db.get<any>(`SELECT COALESCE(last_at, answered_at) AS at FROM staff_location_requests WHERE user_id = ? AND status = 'shared' AND lat IS NOT NULL ORDER BY id DESC LIMIT 1`, id).catch(() => undefined);
           const live = await liveFor(db, id);
+          const ended = await db.get<any>(`SELECT MAX(live_until) AS ended FROM staff_location_requests WHERE user_id = ? AND status = 'shared' AND mode = 'live' AND live_until <= ? AND substr(answered_at, 1, 10) = ?`, id, new Date(clockNow()).toISOString(), day).catch(() => undefined);
           return locationStatusOf({
+            liveEndedAt: ended?.ended ?? null,
             device: dev ?? null,
             positions: [
               ...(rec?.in_lat != null ? [{ kind: 'check_in' as const, at: rec.clock_in }] : []),

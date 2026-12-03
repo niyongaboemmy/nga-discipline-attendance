@@ -85,6 +85,8 @@ export interface LocationStatus {
   source: 'live' | 'phone' | 'check_in' | 'check_out' | 'shared' | null;
   liveUntil: string | null;
   autoShare: boolean;
+  /** live sharing that ended earlier today */
+  liveEndedAt?: string | null;
 }
 
 export interface OverviewRow {

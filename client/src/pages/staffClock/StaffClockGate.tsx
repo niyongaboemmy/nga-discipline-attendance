@@ -87,7 +87,7 @@ export const StaffClockGate: React.FC = () => {
   const [locOpen, setLocOpen] = useState(false);
   const [locPick, setLocPick] = useState<'all' | 'live' | 'on' | 'off'>('all');
   const [look, setLook] = useState<number | null>(null);
-  const [askFor, setAskFor] = useState<{ id: string; name: string } | null>(null);
+  const [askFor, setAskFor] = useState<{ id: string; name: string; off?: boolean; auto?: boolean } | null>(null);
   const [sound, setSound] = useState(() => { try { return localStorage.getItem(SOUND_KEY) === '1'; } catch { return false; } });
   const audio = useRef<AudioContext | null>(null);
   const seen = useRef<Set<string> | null>(null);
@@ -168,7 +168,9 @@ export const StaffClockGate: React.FC = () => {
   const locShown = locPick === 'all' ? locRows : locRows.filter((r) => (locPick === 'off' ? r.location!.state === 'off' || r.location!.state === 'blocked' : r.location!.state === locPick));
   const locChip = (id: string, name: string) => {
     const st = locBy.get(id);
-    return st ? <LocationChip status={st} now={now} compact onClick={() => setPerson({ id, name, tab: 'device' })} testId="gate-location" /> : null;
+    return st ? <LocationChip status={st} now={now} compact card testId="gate-location"
+      onOpenMap={() => setPerson({ id, name, tab: 'device' })}
+      onAsk={can('STAFF_DEVICES_MANAGE') ? () => setAskFor({ id, name, off: st.state === 'blocked' || st.state === 'off', auto: st.autoShare }) : undefined} /> : null;
   };
   const head = model ? gateHeadline(model) : null;
   const key = (id: string) => `${mode}:${id}`;
@@ -461,7 +463,7 @@ export const StaffClockGate: React.FC = () => {
                   <button key={r.userId} type="button" className="lc-row" data-state={r.location!.state} onClick={() => { setLocOpen(false); setPerson({ id: r.userId, name: r.name, tab: 'device' }); }} data-testid="gate-location-row">
                     <UserAvatar decorative userId={r.userId} name={r.name} px={40} className="gt-av gt-av-sm" />
                     <span className="gt-row-text"><b>{r.name}</b><small className="sc-num">{r.checkIn ? `In ${r.checkIn.slice(0, 5)}` : 'Not checked in'}{r.checkOut ? ` · out ${r.checkOut.slice(0, 5)}` : ''}</small></span>
-                    <LocationChip status={r.location!} now={now} />
+                    <LocationChip status={r.location!} now={now} compact />
                     <ChevronRight size={16} aria-hidden />
                   </button>
                 ))}
@@ -499,7 +501,7 @@ export const StaffClockGate: React.FC = () => {
         </div>
       )}
       {look != null && <CheckReviewSheet key={look} recordId={look} onClose={() => setLook(null)} onDecided={() => void load()} />}
-      {askFor && <AskLocationDialog person={askFor} onClose={() => setAskFor(null)} onSent={() => void load()} />}
+      {askFor && <AskLocationDialog person={askFor} locationOff={!!askFor.off} automatic={!!askFor.auto} onClose={() => setAskFor(null)} onSent={() => void load()} />}
 
       {person && (
         <StaffHistoryModal key={`${person.id}:${person.tab ?? ''}`} personId={person.id} name={person.name} initialTab={person.tab}

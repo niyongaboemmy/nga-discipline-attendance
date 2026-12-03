@@ -25,7 +25,13 @@ export interface MapPoint {
   accuracy: number;
   label: string;
   tone: 'blue' | 'amber' | 'green' | 'red';
+  /** a line under the label in the pin's details card (e.g. "inside the school area") */
+  detail?: string;
 }
+
+const esc = (t: string) => t.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
+const metresWord = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
+const info = (title: string, body: string) => `<b>${esc(title)}</b><span>${esc(body)}</span>`;
 
 const TONE: Record<MapPoint['tone'], string> = { blue: '#2563eb', amber: '#d97706', green: '#059669', red: '#dc2626' };
 const BASES = {
@@ -89,9 +95,13 @@ interface MapProps {
   panel?: ReactNode;
   /** a badge over the map (e.g. "Live now") */
   badge?: ReactNode;
+  /** shown over the map in full screen only (a dialog opened from the side panel) */
+  fullOverlay?: ReactNode;
+  /** told when full screen opens or closes */
+  onFullChange?: (full: boolean) => void;
 }
 
-function MapInner({ zones, points, height, label, trails = [], fitKey = '', follow = false, panel, badge }: MapProps) {
+function MapInner({ zones, points, height, label, trails = [], fitKey = '', follow = false, panel, badge, fullOverlay, onFullChange }: MapProps) {
   const wrap = useRef<HTMLDivElement>(null);
   const el = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -103,6 +113,7 @@ function MapInner({ zones, points, height, label, trails = [], fitKey = '', foll
     try { return localStorage.getItem(BASE_KEY) === 'sat' ? 'sat' : 'map'; } catch { return 'map'; }
   });
   const [full, setFull] = useState(false);
+  useEffect(() => { onFullChange?.(full); }, [full, onFullChange]);
   const [active, setActive] = useState(0);
 
   const fit = (animate = true) => {
@@ -118,9 +129,16 @@ function MapInner({ zones, points, height, label, trails = [], fitKey = '', foll
     const m = L.map(el.current, { zoomControl: false, attributionControl: true, scrollWheelZoom: false }).setView(zb ? zb.getCenter() : KIGALI, 16);
     mapRef.current = m;
     for (const z of zones) {
-      const style = { color: '#3b82f6', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.14, interactive: false };
-      const shape = z.kind === 'polygon' && z.polygon?.length ? L.polygon(z.polygon.map(([lng, lat]) => [lat, lng] as [number, number]), style) : ok(z.lat) && ok(z.lng) ? L.circle([z.lat, z.lng], { radius: z.radius ?? 100, ...style }) : null;
-      shape?.addTo(m).bindTooltip(z.name || 'School area', { direction: 'center', className: 'cm-zone-label' });
+      const style = { color: '#3b82f6', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.14, interactive: true, bubblingMouseEvents: true };
+      const isPoly = z.kind === 'polygon' && !!z.polygon?.length;
+      const shape = isPoly ? L.polygon(z.polygon!.map(([lng, lat]) => [lat, lng] as [number, number]), style) : ok(z.lat) && ok(z.lng) ? L.circle([z.lat, z.lng], { radius: z.radius ?? 100, ...style }) : null;
+      if (!shape) continue;
+      shape.addTo(m).bindTooltip(
+        info(z.name || 'School area', `${isPoly ? 'The school grounds as drawn by the office' : `Within ${z.radius ?? 100} m of the school`}. A check-in inside this area counts as at school.`),
+        { sticky: true, direction: 'top', offset: [0, -8], className: 'cm-info' },
+      );
+      shape.on('mouseover', () => shape.setStyle({ weight: 3, fillOpacity: 0.24 }));
+      shape.on('mouseout', () => shape.setStyle({ weight: 2, fillOpacity: 0.14 }));
     }
     overlay.current = L.layerGroup().addTo(m);
     fitted.current = null;
@@ -150,10 +168,25 @@ function MapInner({ zones, points, height, label, trails = [], fitKey = '', foll
     points.forEach((p, n) => {
       if (!ok(p.lat) || !ok(p.lng)) return;
       const c = TONE[p.tone];
-      L.circle([p.lat, p.lng], { radius: Math.max(5, p.accuracy || 0), color: c, weight: 1.5, dashArray: '5 5', fillColor: c, fillOpacity: 0.12, interactive: false }).addTo(g);
-      L.marker([p.lat, p.lng], { icon: pin(c, n === 0), zIndexOffset: n === 0 ? 1000 : 0, keyboard: false })
+      const acc = L.circle([p.lat, p.lng], { radius: Math.max(5, p.accuracy || 0), color: c, weight: 1.5, dashArray: '5 5', fillColor: c, fillOpacity: 0.12, interactive: true })
         .addTo(g)
-        .bindTooltip(p.label, { permanent: n === 0, direction: 'right', offset: [12, 0], className: 'cm-tip' });
+        .bindTooltip(
+          info(`Phone accuracy · ${p.label}`, p.accuracy ? `The phone said it was within about ${metresWord(p.accuracy)}: the person was somewhere inside this dashed circle. Smaller is more exact.` : 'The phone did not say how exact this position is.'),
+          { sticky: true, direction: 'top', offset: [0, -8], className: 'cm-info' },
+        );
+      acc.on('mouseover', () => acc.setStyle({ weight: 2.5, fillOpacity: 0.24, dashArray: undefined }));
+      acc.on('mouseout', () => acc.setStyle({ weight: 1.5, fillOpacity: 0.12, dashArray: '5 5' }));
+      const gmaps = `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}`;
+      L.marker([p.lat, p.lng], { icon: pin(c, n === 0), zIndexOffset: n === 0 ? 1000 : 0, keyboard: false, riseOnHover: true })
+        .addTo(g)
+        .bindTooltip(p.label, { permanent: n === 0, direction: 'right', offset: [12, 0], className: 'cm-tip' })
+        .bindPopup(
+          `<div class="cm-pop"><i style="background:${c}"></i><b>${esc(p.label)}</b>${p.detail ? `<span>${esc(p.detail)}</span>` : ''}`
+          + `<span>${p.accuracy ? `Exact to about ${metresWord(p.accuracy)}` : 'Accuracy not known'}</span>`
+          + `<small>${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</small>`
+          + `<a href="${gmaps}" target="_blank" rel="noopener noreferrer">Open in Google Maps</a></div>`,
+          { className: 'cm-popup', offset: [0, -6], closeButton: true, autoPanPadding: [24, 24] },
+        );
       // Outside the school area: how far, on a dashed line to the nearest school point.
       if (n === 0 && (p.tone === 'amber' || p.tone === 'red')) {
         const here = L.latLng(p.lat, p.lng);
@@ -233,7 +266,14 @@ function MapInner({ zones, points, height, label, trails = [], fitKey = '', foll
     <div ref={wrap} className={`cm-wrap${full ? ' cm-full' : ''}`} style={full ? undefined : { height }}>
       <div ref={el} className="cm-map" role="img" aria-label={label} />
       {badge && <div className="cm-badge">{badge}</div>}
+      {(zones.length > 0 || points.length > 0) && (
+        <div className="cm-legend" aria-label="What the map shows">
+          {zones.length > 0 && <span title="A check-in inside this area counts as at school"><i className="cm-lg-zone" />School area</span>}
+          {points.length > 0 && <span title="The person was somewhere inside the dashed circle; smaller is more exact"><i className="cm-lg-acc" />Phone accuracy</span>}
+        </div>
+      )}
       {full && panel && <div className="cm-panel">{panel}</div>}
+      {full && fullOverlay}
       <div className="cm-tools">
         <div className="cm-seg" role="group" aria-label="Map style">
           <button type="button" aria-pressed={base === 'map'} onClick={() => setBase('map')}>Map</button>
