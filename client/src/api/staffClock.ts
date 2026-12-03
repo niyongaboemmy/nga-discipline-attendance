@@ -234,6 +234,8 @@ export interface PersonHistory {
   /** of their last check-ins, how many needed a look (and are still open) */
   recentChecks?: { of: number; needed: number; open: number };
   locationRequest?: LocationRequest | null;
+  /** where their phone last was (check-in, check-out, shared), newest first; last 7 days */
+  lastKnown?: Array<{ kind: 'check_in' | 'check_out' | 'shared'; at: string; lat: number; lng: number; accuracy: number; inside: boolean | null; distance: number | null }>;
   link?: string;
   /** today's problems with their quick fixes */
   issues?: PersonIssue[];

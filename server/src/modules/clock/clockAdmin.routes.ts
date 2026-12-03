@@ -906,6 +906,23 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
           return { of: rows.length, needed: rows.filter((r) => needsReview(r.flags, null)).length, open: rows.filter((r) => needsReview(r.flags, r.review_state)).length };
         })(),
         locationRequest: await latestRequest(db, id),
+        // Where their phone last was: positions the school already has (check-in, check-out,
+        // a shared location) from the last 7 days, newest first. Shown without asking;
+        // a fresh position still needs "Ask for location". Blanked after the retention period.
+        lastKnown: await (async () => {
+          const since = addDays(schoolDateString(new Date(clockNow())), -7);
+          const rec = await db.get<any>(
+            `SELECT * FROM staff_attendance WHERE staff_id = ? AND date >= ? AND (in_lat IS NOT NULL OR out_lat IS NOT NULL) ORDER BY date DESC LIMIT 1`, id, since
+          );
+          const pts: Array<{ kind: 'check_in' | 'check_out' | 'shared'; at: string; lat: number; lng: number; accuracy: number; inside: boolean | null; distance: number | null }> = [];
+          if (rec?.in_lat != null && rec?.in_lng != null) pts.push({ kind: 'check_in', at: rec.clock_in, lat: rec.in_lat, lng: rec.in_lng, accuracy: rec.in_accuracy_m ?? 0, inside: rec.in_zone_id != null, distance: rec.in_distance_m ?? null });
+          if (rec?.out_lat != null && rec?.out_lng != null && rec.clock_out) pts.push({ kind: 'check_out', at: rec.clock_out, lat: rec.out_lat, lng: rec.out_lng, accuracy: rec.out_accuracy_m ?? 0, inside: rec.out_zone_id != null, distance: rec.out_distance_m ?? null });
+          const shared = await db.get<any>(
+            `SELECT answered_at, lat, lng, accuracy_m, inside, distance_m FROM staff_location_requests WHERE user_id = ? AND status = 'shared' AND lat IS NOT NULL AND substr(answered_at, 1, 10) >= ? ORDER BY answered_at DESC LIMIT 1`, id, since
+          ).catch(() => undefined);
+          if (shared) pts.push({ kind: 'shared', at: shared.answered_at, lat: shared.lat, lng: shared.lng, accuracy: shared.accuracy_m ?? 0, inside: shared.inside == null ? null : !!shared.inside, distance: shared.distance_m ?? null });
+          return pts.sort((a, b) => (a.at < b.at ? 1 : -1));
+        })(),
         link: linkFor(currentTenant('clock config').slug).url,
         issues: await (async () => {
           const day = schoolDateString(new Date(clockNow()));

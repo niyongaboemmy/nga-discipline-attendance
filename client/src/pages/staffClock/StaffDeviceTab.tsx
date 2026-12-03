@@ -40,7 +40,21 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
   const d = data.device ?? null;
   const issues = data.issues ?? [];
   const lr = data.locationRequest ?? null;
-  const sharedPoints = useMemo(() => (lr?.status === 'shared' && lr.position ? [{ ...lr.position, label: time(lr.answeredAt), tone: lr.inside ? 'green' as const : 'amber' as const }] : []), [lr]);
+  // Their last known positions: shown at once, no asking (newest first).
+  const known = data.lastKnown ?? [];
+  const KIND_WORD = { check_in: 'check-in', check_out: 'check-out', shared: 'shared' } as const;
+  const knownPoints = useMemo(() => known.map((p, n) => ({
+    lat: p.lat, lng: p.lng, accuracy: p.accuracy,
+    label: `${KIND_WORD[p.kind]} ${time(p.at)}`,
+    tone: n === 0 ? (p.inside === false ? 'amber' as const : 'green' as const) : 'blue' as const,
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  })), [data.lastKnown]);
+  const latest = known[0] ?? null;
+  const whenWord = (iso: string) => {
+    const d0 = new Date(iso);
+    const today = new Date();
+    return d0.toDateString() === today.toDateString() ? `today ${time(iso)}` : `${day(iso)} ${time(iso)}`;
+  };
   const ctx = {
     person: { id: data.person.id, name: data.person.name },
     link: data.link ?? null,
@@ -97,17 +111,31 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
         </div>
       )}
 
+      {latest ? (
+        <div className="dv-shared" data-testid="last-known">
+          <b>Last known location: {whenWord(latest.at)} at {KIND_WORD[latest.kind]}</b>
+          <small>
+            {latest.inside === true ? 'Inside the school area' : latest.inside === false ? `Outside the school area${latest.distance != null ? `, about ${Math.round(latest.distance)} m away` : ''}` : 'Not compared with the school area'}
+            {` · about ${Math.round(latest.accuracy)} m precise`}
+            {known.length > 1 ? ` · also on the map: ${known.slice(1).map((k) => `${KIND_WORD[k.kind]} ${time(k.at)}`).join(', ')}` : ''}
+          </small>
+          <ClockMap zones={data.zones ?? []} points={knownPoints} height={220} label={`Map: where ${first}'s phone last was`} />
+          <small style={{ color: 'var(--text-tertiary)' }}>A phone only sends its location when the check-in page is open on it. For where {first} is right now, use "Get a fresh location".</small>
+        </div>
+      ) : d ? (
+        <div className="dv-ok">No location from the last 7 days yet. It appears after {first}'s next check-in, or use "Get a fresh location".</div>
+      ) : null}
+
       <h3 className="dv-h">{issues.some((i) => i.severity !== 'info') ? 'Things to sort out' : issues.length ? 'Just so you know' : 'All good'}</h3>
       {issues.length ? <IssueList issues={issues} ctx={ctx} /> : (
         <div className="dv-ok"><CheckCircle2 size={18} />Nothing stops {first} from checking in.{data.card ? ' A staff card is a backup for days the phone fails.' : ''}</div>
       )}
       {data.card && issues.length > 0 && <div className="dv-ok"><CheckCircle2 size={18} />Has a staff QR card: a backup at the gate if the phone fails.</div>}
 
-      {lr && (lr.status === 'shared' || lr.status === 'declined' || lr.status === 'pending') && (
+      {lr && (lr.status === 'declined' || lr.status === 'pending') && (
         <div className="dv-shared" data-testid="location-request">
-          <b>{lr.status === 'shared' ? `Shared location · ${day(lr.answeredAt)} ${time(lr.answeredAt)}` : lr.status === 'declined' ? `${first} chose not to share (${time(lr.answeredAt)})` : `Asked for location at ${time(lr.createdAt)} · waiting`}</b>
-          <small>Reason: {lr.reason}{lr.requestedBy ? ` · asked by ${lr.requestedBy}` : ''}{lr.status === 'shared' && lr.position ? ` · about ${Math.round(lr.position.accuracy)} m precise · ${lr.inside ? 'inside the school area' : lr.distance != null ? `${Math.round(lr.distance)} m from school` : ''}` : ''}</small>
-          {sharedPoints.length > 0 && <ClockMap zones={data.zones ?? []} points={sharedPoints} height={200} label={`Map: where ${first}'s phone was when they shared it`} />}
+          <b>{lr.status === 'declined' ? `${first} chose not to share (${time(lr.answeredAt)})` : `Asked for a fresh location at ${time(lr.createdAt)} · waiting`}</b>
+          <small>Reason: {lr.reason}{lr.requestedBy ? ` · asked by ${lr.requestedBy}` : ''}</small>
         </div>
       )}
 
@@ -122,7 +150,7 @@ export function StaffDeviceTab({ data, canManage, onChanged }: { data: PersonHis
 
       {canManage && (
         <div className="dv-foot">
-          {d ? <button type="button" className="sc-btn sc-btn-sm" onClick={() => setAsk(true)} data-testid="device-ask-location"><MapPin size={15} /> Ask for location</button> : <span />}
+          {d ? <button type="button" className="sc-btn sc-btn-sm" onClick={() => setAsk(true)} data-testid="device-ask-location"><MapPin size={15} /> Get a fresh location</button> : <span />}
           {d && <button type="button" className="sc-btn sc-btn-sm sc-btn-danger" onClick={() => setResetOpen(true)} data-testid="device-reset"><RotateCcw size={15} /> Reset device</button>}
         </div>
       )}
