@@ -200,8 +200,18 @@ export interface MapZone { id: number; name: string; kind: 'circle' | 'polygon';
 /** "Ask for location": the office asks one person to share where their phone is, once. */
 export interface LocationRequest {
   id: number; status: 'pending' | 'shared' | 'declined' | 'expired' | 'cancelled'; reason: string; requestedBy: string | null;
+  mode?: 'once' | 'live'; live?: boolean; liveUntil?: string | null; lastAt?: string | null;
   createdAt: string; expiresAt: string; answeredAt: string | null;
   position: { lat: number; lng: number; accuracy: number } | null; distance: number | null; inside: boolean | null;
+}
+
+export interface LiveShare extends LocationRequest { trail: Array<{ at: string; lat: number; lng: number; accuracy: number }> }
+export interface DayPosition { kind: 'check_in' | 'check_out' | 'shared'; at: string; lat: number; lng: number; accuracy: number; inside: boolean | null; distance: number | null }
+/** One person's positions on a day (map date picker), the days that still have some, live sharing. */
+export interface DayLocations {
+  date: string; today: string; keptFrom: string; checkIn: string | null; checkOut: string | null; status: string | null;
+  points: DayPosition[]; trails: Array<{ requestId: number; points: Array<{ at: string; lat: number; lng: number }> }>;
+  days: string[]; live: LiveShare | null; zones: MapZone[];
 }
 
 /** What a check-in flag means, in plain words (server flagInfo.ts). */
@@ -227,6 +237,8 @@ export interface PersonHistory {
     registered_at: string; last_used_at: string | null; reminders: number;
     /** does location work on it: on / blocked / off / unavailable (null: not known yet) */
     location_state?: 'on' | 'blocked' | 'off' | 'unavailable' | null; location_at?: string | null;
+    /** they chose "share automatically when the school asks" */
+    auto_share?: number;
   } | null;
   /** a new phone waiting for the office to allow it */
   pendingDevice?: { id: number; label: string | null; form_factor: string; os: string | null; browser: string | null; google_email: string; registered_at: string } | null;
@@ -234,6 +246,8 @@ export interface PersonHistory {
   /** of their last check-ins, how many needed a look (and are still open) */
   recentChecks?: { of: number; needed: number; open: number };
   locationRequest?: LocationRequest | null;
+  /** live sharing running now, with its path */
+  live?: LiveShare | null;
   /** where their phone last was (check-in, check-out, shared), newest first; last 7 days */
   lastKnown?: Array<{ kind: 'check_in' | 'check_out' | 'shared'; at: string; lat: number; lng: number; accuracy: number; inside: boolean | null; distance: number | null }>;
   link?: string;
@@ -338,7 +352,9 @@ export const staffClockApi = {
   deviceAction: (id: number, action: 'approve' | 'decline' | 'revoke', reason?: string) => apiPost<ClockDevice>(`/api/staff/clock/devices/${id}/${action}`, { reason }),
   review: (recordId: number, decision: 'accepted' | 'invalid', note?: string) => apiPost(`/api/staff/clock/attendance/${recordId}/review`, { decision, note }),
   checkDetail: (recordId: number) => data(apiGet<CheckDetail>(`/api/staff/clock/attendance/${recordId}/check`)),
-  askLocation: (personId: string, reason: string) => apiPost<{ request: LocationRequest; notified: boolean }>(`/api/staff/clock/people/${encodeURIComponent(personId)}/location-request`, { reason }),
+  askLocation: (personId: string, reason: string, mode: 'once' | 'live' = 'once') =>
+    apiPost<{ request: LocationRequest; notified: boolean; automatic: boolean; locationOff: boolean }>(`/api/staff/clock/people/${encodeURIComponent(personId)}/location-request`, { reason, mode }),
+  dayLocations: (personId: string, date?: string) => data(apiGet<DayLocations>(`/api/staff/clock/people/${encodeURIComponent(personId)}/locations${date ? `?date=${date}` : ''}`)),
   cards: () => data(apiGet<Array<{ id: number; user_id: string; user_name: string; issued_at: string; last_used_at: string | null }>>('/api/staff/clock/cards')),
   issueCards: (people: Array<{ id: string; name: string }>) => data(apiPost<{ school: string; cards: IssuedCard[] }>('/api/staff/clock/cards', { people })),
   revokeCard: (id: number) => apiPost(`/api/staff/clock/cards/${id}/revoke`),

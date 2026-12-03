@@ -108,16 +108,21 @@ export function IssueList({ issues, ctx, hideInfo = false }: { issues: PersonIss
 
 const REASONS = ['Meeting starting', 'Not at the gate yet', 'Checking you are safe', 'Duty assignment'];
 
-export function AskLocationDialog({ person, onClose, onSent }: { person: { id: string; name: string }; onClose: () => void; onSent?: () => void }) {
+export function AskLocationDialog({ person, onClose, onSent, locationOff = false, automatic = false }: { person: { id: string; name: string }; onClose: () => void; onSent?: () => void; locationOff?: boolean; automatic?: boolean }) {
   const toast = useToast();
   const [reason, setReason] = useState(REASONS[0]);
+  const [mode, setMode] = useState<'once' | 'live'>('once');
   const [busy, setBusy] = useState(false);
   const first = person.name.split(' ')[0];
   const send = async () => {
     setBusy(true);
     try {
-      const r = await staffClockApi.askLocation(person.id, reason);
-      toast.success(r.data?.notified ? `Sent to ${first}'s phone` : `${first} will see it on the check-in page`, 'They choose whether to share their location, once.');
+      const r = await staffClockApi.askLocation(person.id, reason, mode);
+      const d = r.data;
+      toast.success(
+        d?.locationOff ? `Asked ${first} to turn location on` : d?.automatic ? `${first}'s phone shares automatically` : d?.notified ? `Sent to ${first}'s phone` : `${first} will see it on the check-in page`,
+        d?.locationOff ? 'The check-in page shows them how, then shares the location.' : d?.automatic ? 'The map updates as soon as their check-in page is open.' : 'They choose whether to share. The map updates when they do.'
+      );
       onSent?.();
       onClose();
     } catch (e) {
@@ -129,18 +134,28 @@ export function AskLocationDialog({ person, onClose, onSent }: { person: { id: s
   return (
     <div className="qd-back" onClick={onClose}>
       <div className="qd" role="dialog" aria-modal="true" aria-label={`Ask ${first} for their location`} onClick={(e) => e.stopPropagation()}>
-        <h2>Ask {first} where they are?</h2>
+        <h2>{locationOff ? `Ask ${first} to turn location on?` : `Get ${first}'s location`}</h2>
         <ul>
-          <li>{first} gets a message and decides: share their location once, or not now.</li>
-          <li>Nothing is followed in the background. The request ends after 30 minutes.</li>
-          <li>{first} sees the reason you choose:</li>
+          {locationOff ? (
+            <li>Location is off or blocked on {first}'s phone. They get a message, and the check-in page shows how to turn it on, then shares.</li>
+          ) : automatic ? (
+            <li>{first} chose to share automatically: no question for them. Their phone sends the location as soon as the check-in page is open (a message opens it).</li>
+          ) : (
+            <li>{first} gets a message and decides: share, or not now.</li>
+          )}
+          <li>A phone only sends its location while the check-in page is open on it. The request ends after 30 minutes.</li>
         </ul>
+        <div className="qd-chips" role="group" aria-label="How long">
+          <button type="button" className="qd-chip" aria-pressed={mode === 'once'} onClick={() => setMode('once')}>Once</button>
+          <button type="button" className="qd-chip" aria-pressed={mode === 'live'} onClick={() => setMode('live')}>Live for 15 min</button>
+        </div>
+        <p>{first} sees the reason:</p>
         <div className="qd-chips">
           {REASONS.map((r) => <button key={r} type="button" className="qd-chip" aria-pressed={reason === r} onClick={() => setReason(r)}>{r}</button>)}
         </div>
         <div className="qd-actions">
           <button type="button" className="sc-btn" onClick={onClose} disabled={busy}>Cancel</button>
-          <button type="button" className="sc-btn sc-btn-primary" onClick={() => void send()} disabled={busy} data-testid="ask-location-send">{busy && <Spinner />}Ask {first}</button>
+          <button type="button" className="sc-btn sc-btn-primary" onClick={() => void send()} disabled={busy} data-testid="ask-location-send">{busy && <Spinner />}{locationOff ? `Ask ${first}` : mode === 'live' ? 'Ask to share live' : `Ask ${first}`}</button>
         </div>
       </div>
     </div>

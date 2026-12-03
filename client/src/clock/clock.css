@@ -961,3 +961,14 @@ span.ck-cal-cell { cursor: default; }
 .ck-e-pop-link { align-self: flex-start; margin-top: 4px; height: 34px; padding: 0 14px; border-radius: 999px; border: 0; background: var(--ck-blue-tint); color: var(--ck-blue-text); font: 600 13.5px inherit; font-family: inherit; cursor: pointer; }
 @keyframes ck-e-pop { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) { .ck-e-pop { animation: none; } .ck-e-day { transition: none; } .ck-e-day:hover, .ck-e-day.is-open { transform: none; } }
+
+/* Location requests from the school: share once / live / automatically (2026-12-03) */
+.ck-btn-ghost { background: transparent; border: 1px solid var(--ck-border); color: var(--ck-text); }
+.ck-remember { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; color: var(--ck-muted); line-height: 1.4; margin-bottom: 4px; }
+.ck-remember input { width: 20px; height: 20px; flex: none; accent-color: var(--ck-blue); margin-top: 1px; }
+.ck-live { position: fixed; left: 12px; right: 12px; top: calc(env(safe-area-inset-top, 0px) + 10px); z-index: 60; display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 14px; border-radius: 999px; background: var(--ck-green); color: #fff; font-size: 14px; font-weight: 600; max-width: 560px; margin: 0 auto; }
+.ck-live-dot { width: 10px; height: 10px; border-radius: 999px; background: #fff; flex: none; animation: ck-live-blink 1.4s ease-in-out infinite; }
+.ck-live-text { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+.ck-live-stop { height: 32px; padding: 0 14px; border-radius: 999px; border: 0; background: rgba(255, 255, 255, .22); color: #fff; font-weight: 700; font-size: 13px; cursor: pointer; }
+@keyframes ck-live-blink { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .ck-live-dot { animation: none; } }

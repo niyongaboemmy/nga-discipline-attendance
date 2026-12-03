@@ -107,7 +107,12 @@ export function ClockApp() {
   const [confirmOut, setConfirmOut] = useState(false);
   /** the school office asks where you are (Ask for location) */
   const [ask, setAsk] = useState<LocationAsk | null>(null);
-  const [askBusy, setAskBusy] = useState<'share' | 'decline' | null>(null);
+  const [askBusy, setAskBusy] = useState<'share' | 'share_live' | 'decline' | null>(null);
+  /** "share automatically when the school asks" (their own switch), the tick box in the request sheet */
+  const [autoShareOn, setAutoShareOn] = useState(false);
+  const [remember, setRemember] = useState(false);
+  /** live sharing running from this page: which request, until when */
+  const [liveShare, setLiveShare] = useState<{ id: number; until: number } | null>(null);
   const [help, setHelp] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const [success, setSuccess] = useState<PunchResult | null>(null);
@@ -586,15 +591,30 @@ export function ClockApp() {
     return () => { alive = false; window.clearInterval(t); document.removeEventListener('visibilitychange', onVis); };
   }, [view, slug, token]);
 
-  const answerAsk = async (answer: 'share' | 'decline') => {
+  // Their switch and any live sharing still running (after a reload).
+  useEffect(() => {
+    if (view !== 'daily' || !slug || !token) return;
+    let alive = true;
+    void clockApi.autoShare(slug, token).then((r) => alive && setAutoShareOn(!!r?.on)).catch(() => undefined);
+    void clockApi.locationLive(slug, token).then((r) => alive && r && setLiveShare({ id: r.id, until: Date.parse(r.liveUntil) })).catch(() => undefined);
+    return () => { alive = false; };
+  }, [view, slug, token]);
+
+  const answerAsk = async (answer: 'share' | 'share_live' | 'decline', auto = false) => {
     if (!ask || !slug || !token || askBusy) return;
     setAskBusy(answer);
     try {
-      if (answer === 'share') {
+      if (answer === 'share' || answer === 'share_live') {
         const r = await locate(true);
-        if (!r) { flash(t('askNoLocation'), true); return; }
+        if (!r) { if (!auto) flash(t('askNoLocation'), true); return; }
         await clockApi.answerLocation(slug, token, ask.id, { answer, position: { lat: r.best.lat, lng: r.best.lng, accuracy: r.best.accuracy, ts: r.best.ts } });
-        flash(t('askShared'));
+        if (answer === 'share_live') {
+          setLiveShare({ id: ask.id, until: Date.now() + 15 * 60_000 });
+          flash(t('liveStarted'));
+        } else flash(auto ? t('autoShared') : t('askShared'));
+        if (remember && !autoShareOn) {
+          await clockApi.setAutoShare(slug, token, true).then(() => setAutoShareOn(true)).catch(() => undefined);
+        }
       } else {
         await clockApi.answerLocation(slug, token, ask.id, { answer });
         flash(t('askDeclined'));
@@ -605,6 +625,52 @@ export function ClockApp() {
       if (err instanceof ClockApiError && (err.status === 409 || err.status === 404)) setAsk(null);
     } finally {
       setAskBusy(null);
+    }
+  };
+
+  // They chose to share automatically: answer the school's request by itself.
+  useEffect(() => {
+    if (!ask || !autoShareOn || askBusy || view !== 'daily') return;
+    // After the render (not inside the effect body): answering updates state.
+    void Promise.resolve().then(() => answerAsk(ask.mode === 'live' ? 'share_live' : 'share', true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ask, autoShareOn, view]);
+
+  // Live sharing: a fresh position about every 10 s while this page is open, until the time ends or Stop.
+  useEffect(() => {
+    if (!liveShare || !slug || !token || !navigator.geolocation) return;
+    let last = 0;
+    let stopped = false;
+    const end = () => { if (!stopped) { stopped = true; setLiveShare(null); } };
+    const id = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (Date.now() > liveShare.until) return end();
+        if (Date.now() - last < 10_000) return;
+        last = Date.now();
+        void clockApi.liveUpdate(slug, token, liveShare.id, { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy, ts: pos.timestamp })
+          .catch((err) => { if (err instanceof ClockApiError && (err.status === 409 || err.status === 404)) end(); });
+      },
+      () => undefined,
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+    );
+    const timer = window.setInterval(() => { if (Date.now() > liveShare.until) end(); }, 5000);
+    return () => { navigator.geolocation.clearWatch(id); window.clearInterval(timer); };
+  }, [liveShare, slug, token]);
+  const stopLive = async () => {
+    if (!liveShare || !slug || !token) return;
+    const id = liveShare.id;
+    setLiveShare(null);
+    await clockApi.liveStop(slug, token, id).catch(() => undefined);
+    flash(t('liveStopped'));
+  };
+  const toggleAutoShare = async () => {
+    if (!slug || !token) return;
+    const next = !autoShareOn;
+    try {
+      const r = await clockApi.setAutoShare(slug, token, next);
+      setAutoShareOn(!!r?.on);
+    } catch {
+      flash(t('somethingWrong'), true);
     }
   };
 
@@ -867,7 +933,15 @@ export function ClockApp() {
         />
       )}
 
-      {ask && view === 'daily' && !confirmOut && (
+      {liveShare && view === 'daily' && (
+        <div className="ck-live" role="status" data-testid="live-banner">
+          <span className="ck-live-dot" />
+          <span className="ck-live-text">{t('liveBanner')} · {t('liveLeft', { time: (() => { const sec = Math.max(0, Math.round((liveShare.until - now) / 1000)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; })() })}</span>
+          <button className="ck-live-stop" onClick={() => void stopLive()}>{t('liveStop')}</button>
+        </div>
+      )}
+
+      {ask && view === 'daily' && !confirmOut && !autoShareOn && (
         <div className="ck-overlay">
           <div className="ck-sheet" role="dialog" aria-modal="true" aria-label={t('askTitle')} data-testid="location-ask">
             <div className="ck-grabber" />
@@ -875,7 +949,10 @@ export function ClockApp() {
             <p className="ck-sheet-lead">{t('askLead')}</p>
             <p className="ck-sheet-lead"><b>{t('askReason', { reason: ask.reason })}</b>{ask.requestedBy ? ` · ${ask.requestedBy}` : ''}</p>
             <div className="ck-sheet-actions">
-              <button className="ck-btn ck-btn-primary" disabled={!!askBusy} onClick={() => void answerAsk('share')} data-testid="location-ask-share">{askBusy === 'share' ? '…' : t('askShare')}</button>
+              <label className="ck-remember"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> {t('askRemember')}</label>
+              {ask.mode === 'live' && <button className="ck-btn ck-btn-primary" disabled={!!askBusy} onClick={() => void answerAsk('share_live')} data-testid="location-ask-live">{askBusy === 'share_live' ? '…' : t('askShareLive')}</button>}
+              <button className={`ck-btn ${ask.mode === 'live' ? 'ck-btn-ghost' : 'ck-btn-primary'}`} disabled={!!askBusy} onClick={() => void answerAsk('share')} data-testid="location-ask-share">{askBusy === 'share' ? '…' : t('askShare')}</button>
+              {ask.mode !== 'live' && <button className="ck-btn ck-btn-ghost" disabled={!!askBusy} onClick={() => void answerAsk('share_live')} data-testid="location-ask-live">{askBusy === 'share_live' ? '…' : t('askShareLive')}</button>}
               <button className="ck-btn ck-btn-text" disabled={!!askBusy} onClick={() => void answerAsk('decline')}>{t('askNotNow')}</button>
             </div>
           </div>
@@ -923,6 +1000,15 @@ export function ClockApp() {
                 ))}
               </div>
             </div>
+            {token && slug && me && (
+              <div className="ck-help-card ck-help-row">
+                <b>{t('autoShareTitle')}</b>
+                <div className="ck-seg" role="group" aria-label={t('autoShareTitle')}>
+                  <button className="ck-pill" aria-pressed={!autoShareOn} onClick={() => autoShareOn && void toggleAutoShare()}>{t('autoShareOff')}</button>
+                  <button className="ck-pill" aria-pressed={autoShareOn} onClick={() => !autoShareOn && void toggleAutoShare()} data-testid="auto-share-on">{t('autoShareOn')}</button>
+                </div>
+              </div>
+            )}
             {token && slug && me && (
               <div className="ck-help-card ck-help-row ck-signout">
                 {confirmSignOut ? (

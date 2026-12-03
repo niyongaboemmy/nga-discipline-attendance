@@ -13,7 +13,7 @@ import { schoolBranding } from '../../routes/sso.js';
 import { ClockError, clockNow, clockRules, isHoliday, issueCards, loadZones, needsReview, personWeek, scanCard, setManualCheckout, signOutDevice } from './clock.service.js';
 import { haversine, polygonFromZone, validCidrList } from './geofence.js';
 import { FLAG_INFO, flagDetails } from './flagInfo.js';
-import { createLocationRequest, latestRequest } from './locationRequests.js';
+import { createLocationRequest, dayPositions, daysWithPositions, latestRequest, liveFor } from './locationRequests.js';
 import { personIssues, type IssueFacts } from './personIssues.js';
 import { createPairing, readPairing } from './pairing.js';
 import { buildReport, reportStaff } from './clockReport.js';
@@ -888,7 +888,7 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
         plan: planView(book, id, today),
         // The phone or browser they check in with (the office can sign it out), and a staff card if they have one.
         device: (await db.get(
-          `SELECT d.id, d.label, d.form_factor, d.os, d.browser, d.google_email, d.status, d.registered_at, d.last_used_at, d.location_state, d.location_at,
+          `SELECT d.id, d.label, d.form_factor, d.os, d.browser, d.google_email, d.status, d.registered_at, d.last_used_at, d.location_state, d.location_at, d.auto_share,
                   EXISTS(SELECT 1 FROM staff_clock_push p WHERE p.device_id = d.id) AS reminders
              FROM attendance_devices d WHERE d.user_id = ? AND d.status IN ('active','pending')
             ORDER BY CASE d.status WHEN 'active' THEN 0 ELSE 1 END, d.registered_at DESC LIMIT 1`, id)) ?? null,
@@ -906,6 +906,7 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
           return { of: rows.length, needed: rows.filter((r) => needsReview(r.flags, null)).length, open: rows.filter((r) => needsReview(r.flags, r.review_state)).length };
         })(),
         locationRequest: await latestRequest(db, id),
+        live: await liveFor(db, id),
         // Where their phone last was: positions the school already has (check-in, check-out,
         // a shared location) from the last 7 days, newest first. Shown without asking;
         // a fresh position still needs "Ask for location". Blanked after the retention period.
@@ -1158,7 +1159,7 @@ router.get('/attendance/:id/check', authorizePermission('STAFF_ATTENDANCE_VIEW_A
   }
 });
 
-const AskLocationBody = z.object({ reason: z.string().trim().min(3, 'Say why you need the location: the person sees it.').max(200) });
+const AskLocationBody = z.object({ reason: z.string().trim().min(3, 'Say why you need the location: the person sees it.').max(200), mode: z.enum(['once', 'live']).optional() });
 
 /**
  * "Ask for location": ask one person to share where their phone is, once. They see the
@@ -1173,9 +1174,38 @@ router.post('/people/:id/location-request', authorizePermission('STAFF_DEVICES_M
     const device = await db.get<any>(`SELECT user_name FROM attendance_devices WHERE user_id = ? AND status = 'active' ORDER BY registered_at DESC LIMIT 1`, id);
     if (!device) throw new ClockError(409, 'NO_DEVICE', 'This person has no check-in device yet, so there is nowhere to ask.');
     const actor = actorOf(req);
-    const r = await createLocationRequest(db, { userId: id, userName: device.user_name, by: String(actor.id), byName: actor.name ?? null, reason: b.reason, slug: currentTenant('clock config').slug });
-    await recordAudit(db, actor, 'STAFF_CLOCK_LOCATION_REQUESTED', 'staff_location_request', r.request.id, { staff: device.user_name, reason: b.reason, notified: r.notified }, { required: true });
-    return res.json({ success: true, message: r.notified ? 'Request sent to their phone' : 'Request saved: they see it next time they open the check-in page', data: r });
+    const r = await createLocationRequest(db, { userId: id, userName: device.user_name, by: String(actor.id), byName: actor.name ?? null, reason: b.reason, slug: currentTenant('clock config').slug, mode: b.mode });
+    await recordAudit(db, actor, 'STAFF_CLOCK_LOCATION_REQUESTED', 'staff_location_request', r.request.id, { staff: device.user_name, reason: b.reason, mode: b.mode ?? 'once', notified: r.notified, automatic: r.automatic, locationOff: r.locationOff }, { required: true });
+    return res.json({ success: true, message: r.locationOff ? 'Asked them to turn location on' : r.automatic ? 'Asked: their phone shares automatically' : r.notified ? 'Request sent to their phone' : 'Request saved: they see it next time they open the check-in page', data: r });
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+/**
+ * One person's positions on a day (the map's date picker), the days that still have
+ * positions, and their live sharing if it is running (the map follows it).
+ */
+router.get('/people/:id/locations', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async (req: any, res) => {
+  try {
+    const db = getDb();
+    const id = String(req.params.id);
+    const today = schoolDateString(new Date(clockNow()));
+    const asked = String(req.query.date ?? '');
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(asked) && asked <= today ? asked : today;
+    const keep = clockRules().retentionDays;
+    const since = Number.isFinite(keep) && keep > 0 ? addDays(today, -keep) : addDays(today, -365);
+    return res.json({
+      success: true,
+      data: {
+        ...(await dayPositions(db, id, date)),
+        today,
+        keptFrom: since,
+        days: await daysWithPositions(db, id, since),
+        live: await liveFor(db, id),
+        zones: (await loadZones(db, true)).map((z) => ({ id: z.id, name: z.name, kind: z.kind, lat: z.center_lat, lng: z.center_lng, radius: z.kind === 'polygon' ? null : z.radius_m, polygon: z.kind === 'polygon' ? polygonFromZone(z) : null })),
+      },
+    });
   } catch (err) {
     return fail(res, err);
   }

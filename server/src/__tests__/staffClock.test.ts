@@ -1146,3 +1146,54 @@ describe('quick fixes on the day overview', () => {
     expect(ov.body.data.needFix).toBeGreaterThan(0);
   });
 });
+
+describe('live and automatic location sharing, and positions by day', () => {
+  it('shares live for 15 minutes with a path; stop ends it; positions by day for the map', async () => {
+    misPerson(806, 'Live Person', 'live@gmail.com');
+    const phone = await newDevice();
+    now = kigali('07:30', '2026-12-08');
+    await register('nga', 'live@gmail.com', phone);
+    expect((await tap('nga', phone, INSIDE)).status).toBe(200);
+    now = kigali('11:00', '2026-12-08');
+    const a = await request(app).post('/api/staff/clock/people/806/location-request').set(authHeader(adminToken)).send({ reason: 'Meeting starting', mode: 'live' });
+    expect(a.body.data.request).toMatchObject({ mode: 'live', status: 'pending' });
+    const id = a.body.data.request.id;
+    const dev = (path: string) => request(app).post(`/api/clock/nga${path}`).set('X-Clock-Device', phone.token!);
+    expect((await dev(`/location-request/${id}`).send({ answer: 'share_live', position: { ...FAR, ts: Date.now() } })).body.data).toMatchObject({ live: true, mode: 'live', inside: false });
+    now = kigali('11:00', '2026-12-08') + 10_000;
+    expect((await dev(`/location-request/${id}/live`).send({ position: { ...INSIDE, ts: Date.now() } })).body.data).toMatchObject({ live: true, inside: true });
+    const resumed = await request(app).get('/api/clock/nga/location-live').set('X-Clock-Device', phone.token!);
+    expect(resumed.body.data).toMatchObject({ id });
+
+    const loc = await request(app).get('/api/staff/clock/people/806/locations?date=2026-12-08').set(authHeader(adminToken));
+    expect(loc.status).toBe(200);
+    expect(loc.body.data.points.map((p: any) => p.kind)).toEqual(['check_in', 'shared']);
+    expect(loc.body.data.trails[0].points).toHaveLength(2);
+    expect(loc.body.data.live).toMatchObject({ id, live: true });
+    expect(loc.body.data.live.trail).toHaveLength(2);
+    expect(loc.body.data.days).toContain('2026-12-08');
+
+    expect((await dev(`/location-request/${id}/stop`).send({})).status).toBe(200);
+    expect((await dev(`/location-request/${id}/live`).send({ position: { ...INSIDE, ts: Date.now() } })).status).toBe(409);
+    expect((await request(app).get('/api/staff/clock/people/806/locations').set(authHeader(adminToken))).body.data.live).toBeNull();
+  });
+
+  it('automatic sharing is the person’s own switch; with location off the request asks to turn it on', async () => {
+    misPerson(807, 'Auto Person', 'auto@gmail.com');
+    const phone = await newDevice();
+    now = kigali('09:00', '2026-12-08');
+    await register('nga', 'auto@gmail.com', phone);
+    const dev = (path: string) => request(app).post(`/api/clock/nga${path}`).set('X-Clock-Device', phone.token!);
+    expect((await request(app).get('/api/clock/nga/auto-share').set('X-Clock-Device', phone.token!)).body.data).toEqual({ on: false });
+    expect((await dev('/auto-share').send({ on: true })).body.data).toEqual({ on: true });
+    await dev('/location-state').send({ state: 'on' });
+    const ask = () => request(app).post('/api/staff/clock/people/807/location-request').set(authHeader(adminToken)).send({ reason: 'Duty assignment' });
+    expect((await ask()).body.data).toMatchObject({ automatic: true, locationOff: false });
+    await dev('/location-state').send({ state: 'blocked' });
+    const off = await ask();
+    expect(off.body.data).toMatchObject({ automatic: false, locationOff: true });
+    expect(off.body.message).toBe('Asked them to turn location on');
+    const h = await request(app).get('/api/staff/clock/people/807/history').set(authHeader(adminToken));
+    expect(h.body.data.device).toMatchObject({ auto_share: 1, location_state: 'blocked' });
+  });
+});
