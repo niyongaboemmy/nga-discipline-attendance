@@ -11,7 +11,10 @@ import { currentTenant, currentTid } from '../../tenancy/index.js';
 import { fullName, loadStaffRoster } from '../../routes/mis.js';
 import { schoolBranding } from '../../routes/sso.js';
 import { ClockError, clockNow, clockRules, isHoliday, issueCards, loadZones, needsReview, personWeek, scanCard, setManualCheckout, signOutDevice } from './clock.service.js';
-import { haversine, validCidrList } from './geofence.js';
+import { haversine, polygonFromZone, validCidrList } from './geofence.js';
+import { FLAG_INFO, flagDetails } from './flagInfo.js';
+import { createLocationRequest, latestRequest } from './locationRequests.js';
+import { personIssues, type IssueFacts } from './personIssues.js';
 import { createPairing, readPairing } from './pairing.js';
 import { buildReport, reportStaff } from './clockReport.js';
 import { buildPeriod, presetRange, previousRange, type PeriodPreset, type PeriodRecord } from './clockReports.js';
@@ -237,7 +240,59 @@ router.delete('/zones/:id', authorizePermission('STAFF_ATTENDANCE_ZONES_MANAGE')
 // ---------------------------------------------------------------------------
 
 const DEVICE_COLS = `id, user_id, user_name, google_email, form_factor, label, browser, os, model, status, registered_at,
-  approved_at, approved_by, last_used_at, revoked_at, revoked_by, revoke_reason, ip_last`;
+  approved_at, approved_by, last_used_at, revoked_at, revoked_by, revoke_reason, ip_last, location_state, location_at`;
+
+/**
+ * The facts personIssues() needs, read once for everyone (or one person): waiting
+ * devices, staff cards, today's refused taps, sent check-out times, open location
+ * requests. A handful of queries whatever the staff size.
+ */
+async function issueFactsLoader(db: any, today: string, onlyUser?: string) {
+  const one = onlyUser ? ' AND user_id = ?' : '';
+  const arg = onlyUser ? [onlyUser] : [];
+  const pending = await db.all(`SELECT id, user_id, label, registered_at FROM attendance_devices WHERE status = 'pending'${one} ORDER BY registered_at DESC`, ...arg);
+  const cards = new Set((await db.all(`SELECT user_id FROM staff_clock_cards WHERE status = 'active'${one}`, ...arg)).map((x: any) => String(x.user_id)));
+  const refused = await db.all(
+    `SELECT user_id, reason, occurred_at, distance_m, accuracy_m FROM attendance_events WHERE school_date = ? AND kind = 'refused' AND user_id IS NOT NULL${one} ORDER BY id DESC LIMIT 2000`, today, ...arg
+  );
+  const claims = await db.all(
+    `SELECT id, staff_id, date, out_claim FROM staff_attendance WHERE out_claim IS NOT NULL AND clock_out IS NULL AND date >= ? AND COALESCE(review_state,'') <> 'invalid'${onlyUser ? ' AND staff_id = ?' : ''} ORDER BY date DESC`,
+    addDays(today, -14), ...arg
+  );
+  let asked = new Set<string>();
+  try {
+    asked = new Set((await db.all(`SELECT user_id FROM staff_location_requests WHERE status = 'pending' AND expires_at > ?${one}`, new Date(clockNow()).toISOString(), ...arg)).map((x: any) => String(x.user_id)));
+  } catch { /* older file */ }
+  let withReminders = new Set<string>();
+  try { withReminders = new Set((await db.all(`SELECT DISTINCT user_id FROM staff_clock_push${onlyUser ? ' WHERE user_id = ?' : ''}`, ...arg)).map((x: any) => String(x.user_id))); } catch { /* older file */ }
+  const group = <T,>(rows: any[], key: string) => {
+    const m = new Map<string, T[]>();
+    for (const r of rows) { const k = String(r[key]); if (!m.has(k)) m.set(k, []); m.get(k)!.push(r); }
+    return m;
+  };
+  const pendingBy = group<any>(pending, 'user_id');
+  const refusedBy = group<any>(refused, 'user_id');
+  const claimBy = group<any>(claims, 'staff_id');
+  /** this person's facts, given their active device and today's record */
+  return (userId: string, device: any | null, record: any | null, expected: boolean): IssueFacts => {
+    const p = pendingBy.get(userId)?.[0] ?? null;
+    const c = claimBy.get(userId)?.[0] ?? null;
+    const flags: string[] = record?.flags ? JSON.parse(record.flags) : [];
+    const firstLook = flags.map((f) => FLAG_INFO[f.replace(/^out:/, '')]).find((i) => i?.look) ?? null;
+    return {
+      checkedIn: !!record?.clock_in && record.review_state !== 'invalid',
+      expected,
+      device: device ? { id: device.id, label: device.label, form_factor: device.form_factor, location_state: device.location_state ?? null } : null,
+      pending: p ? { id: p.id, label: p.label, registered_at: p.registered_at } : null,
+      hasCard: cards.has(userId),
+      reminders: withReminders.has(userId),
+      refused: (refusedBy.get(userId) ?? []).map((r: any) => ({ reason: String(r.reason || ''), at: String(r.occurred_at || ''), distance: r.distance_m ?? null, accuracy: r.accuracy_m ?? null })),
+      openReview: record && needsReview(record.flags, record.review_state) ? { recordId: record.id, title: firstLook?.title ?? null } : null,
+      claim: c ? { recordId: c.id, date: c.date, time: c.out_claim } : null,
+      locationRequest: asked.has(userId) ? 'pending' : null,
+    };
+  };
+}
 
 router.get('/devices', authorizePermission('STAFF_DEVICES_MANAGE'), async (req: any, res) => {
   try {
@@ -293,19 +348,8 @@ router.post('/devices/:id/:action(approve|decline|revoke)', authorizePermission(
 // The day
 // ---------------------------------------------------------------------------
 
-const FLAG_TEXT: Record<string, string> = {
-  suspicious_accuracy: 'Location precision looks made up',
-  no_jitter: 'Location did not move between readings',
-  stale_fix: 'Location reading was old',
-  impossible_travel: 'Moved impossibly fast since the last tap',
-  twin_punch: 'Same spot and time as another check-in',
-  clock_skew: 'Device clock is wrong',
-  non_school_day: 'Not a working day for them',
-  on_school_network: 'On the school network',
-  manual: 'Check-out time entered by the office',
-  weak_location: 'Imprecise location on their own network: check they were at school',
-  phone_location: 'Used a phone’s location (QR code on a computer)',
-};
+/** Plain titles of the flags (flagInfo.ts holds what each means and what to do). */
+const FLAG_TEXT: Record<string, string> = Object.fromEntries(Object.entries(FLAG_INFO).map(([k, v]) => [k, v.title]));
 
 function bucketsFor(rows: Array<{ clock_in: string | null; status?: string }>, opens: string, lateAfter: number) {
   // Late is what was recorded for the person (their own hours), not the school's cut-off.
@@ -452,6 +496,8 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
     const expected = (id: string) => !holiday && !!ruleOf.get(id)?.works;
     let withReminders = new Set<string>();
     try { withReminders = new Set((await db.all<any[]>(`SELECT DISTINCT user_id FROM staff_clock_push`)).map((x) => String(x.user_id))); } catch { /* older file */ }
+    // Today only: problems that stop someone checking in, with their quick fixes.
+    const factsOf = date === today ? await issueFactsLoader(db, today) : null;
     const rows = [...people.values()].map((p) => {
       const r = recordByUser.get(p.id);
       const d = activeByUser.get(p.id);
@@ -479,6 +525,7 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
         flags,
         needsReview: r ? needsReview(r.flags, r.review_state) : false,
         reviewState: r?.review_state ?? null,
+        issues: factsOf ? personIssues(factsOf(p.id, d ?? null, r ?? null, expected(p.id))) : [],
       };
     });
     rows.sort((a, b) => (a.checkIn ?? '99') .localeCompare(b.checkIn ?? '99') || a.name.localeCompare(b.name));
@@ -542,6 +589,10 @@ router.get('/overview', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async 
         isToday: date === today,
         serverNow: new Date(clockNow()).toISOString(),
         rosterSource,
+        // The school's check-in link (the quick fix "send them the link").
+        link: linkFor(currentTenant('clock config').slug).url,
+        /** people with something to sort out (not only "just so you know") */
+        needFix: rows.filter((x) => x.issues.some((i) => i.severity !== 'info')).length,
         rules: { lateAfter: rules.lateAfter, earlyLeaveBefore: rules.earlyLeaveBefore, opens: rules.opens, enabled: rules.enabled },
         ownPlans: book.ownCount(people.keys(), date),
         now: date === today ? nowSummary(rows, nowMin) : null,
@@ -837,10 +888,33 @@ router.get('/people/:id/history', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL
         plan: planView(book, id, today),
         // The phone or browser they check in with (the office can sign it out), and a staff card if they have one.
         device: (await db.get(
-          `SELECT d.id, d.label, d.form_factor, d.google_email, d.status, d.registered_at, d.last_used_at,
+          `SELECT d.id, d.label, d.form_factor, d.os, d.browser, d.google_email, d.status, d.registered_at, d.last_used_at, d.location_state, d.location_at,
                   EXISTS(SELECT 1 FROM staff_clock_push p WHERE p.device_id = d.id) AS reminders
              FROM attendance_devices d WHERE d.user_id = ? AND d.status IN ('active','pending')
             ORDER BY CASE d.status WHEN 'active' THEN 0 ELSE 1 END, d.registered_at DESC LIMIT 1`, id)) ?? null,
+        // A second device waiting for the office (a new phone within 30 days).
+        pendingDevice: (await db.get(
+          `SELECT id, label, form_factor, os, browser, google_email, registered_at FROM attendance_devices
+            WHERE user_id = ? AND status = 'pending' AND EXISTS(SELECT 1 FROM attendance_devices a WHERE a.user_id = ? AND a.status = 'active')
+            ORDER BY registered_at DESC LIMIT 1`, id, id)) ?? null,
+        earlierDevices: await db.all(
+          `SELECT id, label, form_factor, os, browser, status, registered_at, revoked_at, revoke_reason FROM attendance_devices
+            WHERE user_id = ? AND status NOT IN ('active','pending') ORDER BY COALESCE(revoked_at, registered_at) DESC LIMIT 5`, id),
+        // How many of their last 10 check-ins needed someone to look (for the Device tab's "things to sort out").
+        recentChecks: await (async () => {
+          const rows = await db.all<any[]>(`SELECT flags, review_state FROM staff_attendance WHERE staff_id = ? AND clock_in IS NOT NULL ORDER BY date DESC LIMIT 10`, id);
+          return { of: rows.length, needed: rows.filter((r) => needsReview(r.flags, null)).length, open: rows.filter((r) => needsReview(r.flags, r.review_state)).length };
+        })(),
+        locationRequest: await latestRequest(db, id),
+        link: linkFor(currentTenant('clock config').slug).url,
+        issues: await (async () => {
+          const day = schoolDateString(new Date(clockNow()));
+          const facts = await issueFactsLoader(db, day, id);
+          const active = await db.get(`SELECT id, label, form_factor, location_state FROM attendance_devices WHERE user_id = ? AND status = 'active' ORDER BY registered_at DESC LIMIT 1`, id);
+          const rec = await db.get(`SELECT * FROM staff_attendance WHERE staff_id = ? AND date = ?`, id, day);
+          return personIssues(facts(id, active ?? null, rec ?? null, true));
+        })(),
+        zones: (await loadZones(db, true)).map((z) => ({ id: z.id, name: z.name, kind: z.kind, lat: z.center_lat, lng: z.center_lng, radius: z.kind === 'polygon' ? null : z.radius_m, polygon: z.kind === 'polygon' ? polygonFromZone(z) : null })),
         card: !!(await db.get(`SELECT 1 FROM staff_clock_cards WHERE user_id = ? AND status = 'active'`, id)),
         days: out,
         summary: {
@@ -1013,6 +1087,78 @@ router.post('/attendance/:id/review', authorizePermission('STAFF_DEVICES_MANAGE'
     announceClock('changed', row.staff_id);
     await recordAudit(db, actor, 'STAFF_CLOCK_RECORD_REVIEWED', 'staff_attendance', row.id, { staff: row.staff_name, date: row.date, decision: b.decision, note: b.note }, { required: true });
     return res.json({ success: true, message: b.decision === 'accepted' ? 'Check-in accepted' : 'Marked invalid' });
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+/**
+ * "Look closer" at one check-in: what was noticed, in plain words, the location
+ * readings, where it was on the map against the school area, how often this
+ * happened for the person, and the device used.
+ */
+router.get('/attendance/:id/check', authorizePermission('STAFF_ATTENDANCE_VIEW_ALL'), async (req: any, res) => {
+  try {
+    const db = getDb();
+    const row = await db.get<any>(`SELECT * FROM staff_attendance WHERE id = ?`, Number(req.params.id));
+    if (!row) throw new ClockError(404, 'NOT_FOUND', 'That record no longer exists.');
+    const flags: string[] = JSON.parse(row.flags || '[]');
+    const device = row.in_device_id
+      ? await db.get(`SELECT id, label, form_factor, os, browser, registered_at FROM attendance_devices WHERE id = ?`, row.in_device_id)
+      : null;
+    const recent = await db.all<any[]>(
+      `SELECT flags FROM staff_attendance WHERE staff_id = ? AND clock_in IS NOT NULL AND date <= ? ORDER BY date DESC LIMIT 10`, row.staff_id, row.date
+    );
+    let readings: number[] = [];
+    try { readings = (JSON.parse(row.in_readings || '[]') as unknown[]).map(Number).filter(Number.isFinite).slice(0, 11); } catch { readings = []; }
+    return res.json({
+      success: true,
+      data: {
+        recordId: row.id,
+        person: { id: String(row.staff_id), name: row.staff_name },
+        date: row.date,
+        checkIn: safeClockLabel(row.clock_in),
+        checkOut: safeClockLabel(row.clock_out),
+        status: row.status,
+        source: row.source,
+        reviewState: row.review_state ?? null,
+        reviewNote: row.review_note ?? null,
+        needsReview: needsReview(row.flags, row.review_state),
+        flags: flagDetails(flags.filter((f) => !f.startsWith('out:'))),
+        readings,
+        accuracy: row.in_accuracy_m ?? null,
+        distance: row.in_distance_m ?? null,
+        // Coordinates are blanked after the school's retention period: no map then.
+        position: row.in_lat != null && row.in_lng != null ? { lat: row.in_lat, lng: row.in_lng, accuracy: row.in_accuracy_m ?? 0 } : null,
+        insideZone: row.in_zone_id != null,
+        zones: (await loadZones(db, true)).map((z) => ({ id: z.id, name: z.name, kind: z.kind, lat: z.center_lat, lng: z.center_lng, radius: z.kind === 'polygon' ? null : z.radius_m, polygon: z.kind === 'polygon' ? polygonFromZone(z) : null })),
+        device,
+        pattern: { of: recent.length, flagged: recent.filter((r) => needsReview(r.flags, null)).length },
+      },
+    });
+  } catch (err) {
+    return fail(res, err);
+  }
+});
+
+const AskLocationBody = z.object({ reason: z.string().trim().min(3, 'Say why you need the location: the person sees it.').max(200) });
+
+/**
+ * "Ask for location": ask one person to share where their phone is, once. They see the
+ * reason and decide on their check-in page; their phone gets a notification when
+ * reminders are on. Audited.
+ */
+router.post('/people/:id/location-request', authorizePermission('STAFF_DEVICES_MANAGE'), async (req: any, res) => {
+  try {
+    const b = AskLocationBody.parse(req.body ?? {});
+    const db = getDb();
+    const id = String(req.params.id);
+    const device = await db.get<any>(`SELECT user_name FROM attendance_devices WHERE user_id = ? AND status = 'active' ORDER BY registered_at DESC LIMIT 1`, id);
+    if (!device) throw new ClockError(409, 'NO_DEVICE', 'This person has no check-in device yet, so there is nowhere to ask.');
+    const actor = actorOf(req);
+    const r = await createLocationRequest(db, { userId: id, userName: device.user_name, by: String(actor.id), byName: actor.name ?? null, reason: b.reason, slug: currentTenant('clock config').slug });
+    await recordAudit(db, actor, 'STAFF_CLOCK_LOCATION_REQUESTED', 'staff_location_request', r.request.id, { staff: device.user_name, reason: b.reason, notified: r.notified }, { required: true });
+    return res.json({ success: true, message: r.notified ? 'Request sent to their phone' : 'Request saved: they see it next time they open the check-in page', data: r });
   } catch (err) {
     return fail(res, err);
   }

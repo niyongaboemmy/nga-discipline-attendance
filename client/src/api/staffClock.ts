@@ -71,7 +71,16 @@ export interface ClockDevice {
   revoke_reason: string | null;
 }
 
+/** Something that stops a person checking in, or that the office should sort out (server personIssues.ts). */
+export type IssueFix = 'allow_device' | 'decline_device' | 'copy_link' | 'look_closer' | 'confirm_checkout' | 'ask_location' | 'scan_card';
+export interface PersonIssue {
+  key: string; severity: 'block' | 'warn' | 'info'; title: string; detail: string; fixes: IssueFix[];
+  deviceId?: number; recordId?: number; claim?: { date: string; time: string };
+}
+
 export interface OverviewRow {
+  /** today's problems with their quick fixes */
+  issues?: PersonIssue[];
   recordId: number | null;
   userId: string;
   name: string;
@@ -97,6 +106,10 @@ export interface OverviewRow {
 }
 
 export interface Overview {
+  /** the school's check-in link (quick fix: send it) */
+  link?: string;
+  /** people with something to sort out today */
+  needFix?: number;
   date: string;
   isToday: boolean;
   serverNow: string;
@@ -181,13 +194,50 @@ export interface StaffPlan {
   upcoming: { effectiveFrom: string; days: WeekPlan | null; note: string | null } | null;
   versions: Array<{ effectiveFrom: string; own: boolean; updatedByName: string | null; updatedAt: string }>;
 }
+/** A school area for the small maps. */
+export interface MapZone { id: number; name: string; kind: 'circle' | 'polygon'; lat: number; lng: number; radius: number | null; polygon: Array<[number, number]> | null }
+
+/** "Ask for location": the office asks one person to share where their phone is, once. */
+export interface LocationRequest {
+  id: number; status: 'pending' | 'shared' | 'declined' | 'expired' | 'cancelled'; reason: string; requestedBy: string | null;
+  createdAt: string; expiresAt: string; answeredAt: string | null;
+  position: { lat: number; lng: number; accuracy: number } | null; distance: number | null; inside: boolean | null;
+}
+
+/** What a check-in flag means, in plain words (server flagInfo.ts). */
+export interface FlagDetail { key: string; title: string; means: string; harmless: string | null; todo: string; look: boolean }
+
+/** "Look closer" at one check-in. */
+export interface CheckDetail {
+  recordId: number; person: { id: string; name: string }; date: string; checkIn: string | null; checkOut: string | null; status: string; source: string;
+  reviewState: string | null; reviewNote: string | null; needsReview: boolean; flags: FlagDetail[]; readings: number[]; accuracy: number | null; distance: number | null;
+  position: { lat: number; lng: number; accuracy: number } | null; insideZone: boolean; zones: MapZone[];
+  device: { id: number; label: string | null; form_factor: string; os: string | null; browser: string | null; registered_at: string } | null;
+  pattern: { of: number; flagged: number };
+}
+
 export interface PersonHistory {
   person: { id: string; name: string; role: string | null };
   from: string; to: string; today: string; trackingFrom: string;
   rules: { lateAfter: string | null; earlyLeaveBefore: string };
   plan?: StaffPlan;
   /** the phone or browser they check in with (null: none registered) */
-  device?: { id: number; label: string | null; form_factor: string; google_email: string; status: 'active' | 'pending'; registered_at: string; last_used_at: string | null; reminders: number } | null;
+  device?: {
+    id: number; label: string | null; form_factor: string; os?: string | null; browser?: string | null; google_email: string; status: 'active' | 'pending';
+    registered_at: string; last_used_at: string | null; reminders: number;
+    /** does location work on it: on / blocked / off / unavailable (null: not known yet) */
+    location_state?: 'on' | 'blocked' | 'off' | 'unavailable' | null; location_at?: string | null;
+  } | null;
+  /** a new phone waiting for the office to allow it */
+  pendingDevice?: { id: number; label: string | null; form_factor: string; os: string | null; browser: string | null; google_email: string; registered_at: string } | null;
+  earlierDevices?: Array<{ id: number; label: string | null; form_factor: string; os: string | null; browser: string | null; status: string; registered_at: string; revoked_at: string | null; revoke_reason: string | null }>;
+  /** of their last check-ins, how many needed a look (and are still open) */
+  recentChecks?: { of: number; needed: number; open: number };
+  locationRequest?: LocationRequest | null;
+  link?: string;
+  /** today's problems with their quick fixes */
+  issues?: PersonIssue[];
+  zones?: MapZone[];
   /** they have a printed staff card */
   card?: boolean;
   days: HistoryDay[];
@@ -285,6 +335,8 @@ export const staffClockApi = {
   devices: (status?: string) => data(apiGet<ClockDevice[]>(`/api/staff/clock/devices${status ? `?status=${status}` : ''}`)),
   deviceAction: (id: number, action: 'approve' | 'decline' | 'revoke', reason?: string) => apiPost<ClockDevice>(`/api/staff/clock/devices/${id}/${action}`, { reason }),
   review: (recordId: number, decision: 'accepted' | 'invalid', note?: string) => apiPost(`/api/staff/clock/attendance/${recordId}/review`, { decision, note }),
+  checkDetail: (recordId: number) => data(apiGet<CheckDetail>(`/api/staff/clock/attendance/${recordId}/check`)),
+  askLocation: (personId: string, reason: string) => apiPost<{ request: LocationRequest; notified: boolean }>(`/api/staff/clock/people/${encodeURIComponent(personId)}/location-request`, { reason }),
   cards: () => data(apiGet<Array<{ id: number; user_id: string; user_name: string; issued_at: string; last_used_at: string | null }>>('/api/staff/clock/cards')),
   issueCards: (people: Array<{ id: string; name: string }>) => data(apiPost<{ school: string; cards: IssuedCard[] }>('/api/staff/clock/cards', { people })),
   revokeCard: (id: number) => apiPost(`/api/staff/clock/cards/${id}/revoke`),

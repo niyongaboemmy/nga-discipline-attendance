@@ -158,9 +158,41 @@ export async function migrateStaffClock(db: Database): Promise<void> {
     /* a forgotten check-out: the time the person says they left (HH:MM), for the office to confirm */
     ['out_claim', 'TEXT'],
     ['out_claim_at', 'TEXT'],
+    /* the precision (metres) of each location reading of the check-in, JSON array: the "Look closer" sheet shows them */
+    ['in_readings', 'TEXT'],
   ];
   for (const [name, type] of add) {
     if (!cols.has(name)) await db.run(`ALTER TABLE staff_attendance ADD COLUMN ${name} ${type}`);
   }
   await db.run(`CREATE INDEX IF NOT EXISTS idx_staff_attendance_date ON staff_attendance(date)`);
+
+  // Is location turned on on the check-in device? The check-in page says so (blocked / off / on).
+  const devCols = new Set((await db.all(`PRAGMA table_info(attendance_devices)`)).map((c: any) => c.name));
+  for (const [name, type] of [['location_state', 'TEXT'], ['location_at', 'TEXT']] as Array<[string, string]>) {
+    if (!devCols.has(name)) await db.run(`ALTER TABLE attendance_devices ADD COLUMN ${name} ${type}`);
+  }
+
+  // "Ask for location": the office asks one person to share where their phone is, once.
+  // The person decides (share / not now); the position is kept as long as check-in coordinates.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS staff_location_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      user_name TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      requested_by_name TEXT,
+      reason TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','shared','declined','expired','cancelled')),
+      answered_at TEXT,
+      device_id INTEGER,
+      lat REAL,
+      lng REAL,
+      accuracy_m REAL,
+      distance_m REAL,
+      inside INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_location_requests_user ON staff_location_requests(user_id, created_at);
+  `);
 }

@@ -10,6 +10,7 @@ import { detectLang, makeT, type Lang, type T } from './i18n';
 import {
   IconAddHome, IconCheck, IconChevron, IconClock, IconDeviceOff, IconHelp, IconKeyboard, IconMail, IconPhone, IconPhoneCheck, IconPin, IconPinOff, IconQr, IconRetry, IconShield, IconUser, IconWarn, IconWifi,
 } from './icons';
+import type { LocationAsk } from './api';
 import { intentStep, readIntent, reportToAmashuri, amashuriOrigin, withoutIntent, type ClockReport } from './amashuriIntent';
 
 /**
@@ -104,6 +105,9 @@ export function ClockApp() {
   const [busy, setBusy] = useState<'in' | 'out' | null>(null);
   const [offline, setOffline] = useState(false);
   const [confirmOut, setConfirmOut] = useState(false);
+  /** the school office asks where you are (Ask for location) */
+  const [ask, setAsk] = useState<LocationAsk | null>(null);
+  const [askBusy, setAskBusy] = useState<'share' | 'decline' | null>(null);
   const [help, setHelp] = useState(false);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const [success, setSuccess] = useState<PunchResult | null>(null);
@@ -173,6 +177,17 @@ export function ClockApp() {
   };
 
   // ---------------------------------------------------------------- location
+  // Tell the school whether location works on this device (only when it changes).
+  const tokenRef = useRef<string | null>(null);
+  useEffect(() => { tokenRef.current = token; }, [token]);
+  const lastLocRef = useRef<string | null>(null);
+  const reportLoc = useCallback((state: 'on' | 'blocked' | 'off' | 'unavailable') => {
+    const tk = tokenRef.current;
+    if (!slug || !tk || lastLocRef.current === state) return;
+    lastLocRef.current = state;
+    void clockApi.locationState(slug, tk, state).catch(() => { lastLocRef.current = null; });
+  }, [slug]);
+
   const locate = useCallback(
     async (quick = false): Promise<{ best: Fix; samples: Fix[] } | null> => {
       const boot = bootRef.current;
@@ -195,6 +210,7 @@ export function ClockApp() {
           onProgress: (b) => setSeeking(Math.round(b.accuracy)),
         });
         setFix({ ...r, at: Date.now() });
+        reportLoc('on');
         const h = zoneHint(r.best, boot.zones, boot.rules);
         setHint(h);
         const weakOk = weakButPlausible(r.best, h, boot.rules);
@@ -205,9 +221,12 @@ export function ClockApp() {
       } catch (err) {
         if (err instanceof GeoError && err.kind === 'denied') {
           deniedRef.current = true;
+          reportLoc('blocked');
           setGeoMode('failed');
           setView('denied');
         } else {
+          // A computer has no GPS: not finding a location there is normal, not a problem to report.
+          if (!computerRef.current) reportLoc('unavailable');
           setGeoMode('vague');
           setHint(null);
           setGeoFail(err instanceof GeoError ? err.kind : null);
@@ -215,7 +234,7 @@ export function ClockApp() {
         return null;
       }
     },
-    []
+    [reportLoc]
   );
 
   // ---------------------------------------------------------------- loading
@@ -555,6 +574,40 @@ export function ClockApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, me, geoMode, busy, offline, confirmOut]);
 
+  // A location request from the office: checked when the daily screen opens, every minute, and on return.
+  useEffect(() => {
+    if (view !== 'daily' || !slug || !token) return;
+    let alive = true;
+    const check = () => { void clockApi.locationRequest(slug, token).then((r) => alive && setAsk(r ?? null)).catch(() => undefined); };
+    check();
+    const t = window.setInterval(() => document.visibilityState === 'visible' && check(), 60_000);
+    const onVis = () => document.visibilityState === 'visible' && check();
+    document.addEventListener('visibilitychange', onVis);
+    return () => { alive = false; window.clearInterval(t); document.removeEventListener('visibilitychange', onVis); };
+  }, [view, slug, token]);
+
+  const answerAsk = async (answer: 'share' | 'decline') => {
+    if (!ask || !slug || !token || askBusy) return;
+    setAskBusy(answer);
+    try {
+      if (answer === 'share') {
+        const r = await locate(true);
+        if (!r) { flash(t('askNoLocation'), true); return; }
+        await clockApi.answerLocation(slug, token, ask.id, { answer, position: { lat: r.best.lat, lng: r.best.lng, accuracy: r.best.accuracy, ts: r.best.ts } });
+        flash(t('askShared'));
+      } else {
+        await clockApi.answerLocation(slug, token, ask.id, { answer });
+        flash(t('askDeclined'));
+      }
+      setAsk(null);
+    } catch (err) {
+      flash(err instanceof ClockApiError ? err.message : t('somethingWrong'), true);
+      if (err instanceof ClockApiError && (err.status === 409 || err.status === 404)) setAsk(null);
+    } finally {
+      setAskBusy(null);
+    }
+  };
+
   /** Sign this device out: the server forgets it, so does the browser, and the page asks for Google again. */
   const signOutHere = async () => {
     if (!slug || !token) return;
@@ -812,6 +865,21 @@ export function ClockApp() {
             }
           }}
         />
+      )}
+
+      {ask && view === 'daily' && !confirmOut && (
+        <div className="ck-overlay">
+          <div className="ck-sheet" role="dialog" aria-modal="true" aria-label={t('askTitle')} data-testid="location-ask">
+            <div className="ck-grabber" />
+            <h2>{t('askTitle')}</h2>
+            <p className="ck-sheet-lead">{t('askLead')}</p>
+            <p className="ck-sheet-lead"><b>{t('askReason', { reason: ask.reason })}</b>{ask.requestedBy ? ` · ${ask.requestedBy}` : ''}</p>
+            <div className="ck-sheet-actions">
+              <button className="ck-btn ck-btn-primary" disabled={!!askBusy} onClick={() => void answerAsk('share')} data-testid="location-ask-share">{askBusy === 'share' ? '…' : t('askShare')}</button>
+              <button className="ck-btn ck-btn-text" disabled={!!askBusy} onClick={() => void answerAsk('decline')}>{t('askNotNow')}</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {confirmOut && me?.today && (
