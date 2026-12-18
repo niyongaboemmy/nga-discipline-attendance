@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   activityUserKey, allowSwitchAttempt, cachedBranding, clearSessionSlot, guardDecision, misHomeOf, parseSchoolCookie,
-  rememberBranding, schoolLabel, sessionTid, storageChange, switchAttemptsExhausted, switchSchoolUrl, tidOfToken,
+  rememberBranding, schoolLabel, sessionReplaced, sessionTid, sidOfSession, storageChange, switchAttemptsExhausted, switchSchoolUrl, tidOfToken,
   MAX_TRIES, TRY_WINDOW_MS,
 } from '../src/tenancy/school.ts';
 import { clearCache, enqueue, flush, list, waitingElsewhere, writeCache, readCache, tokenFitsItem, type RegisterPayload } from '../src/offline/outbox.ts';
@@ -188,4 +188,30 @@ test('switch link, MIS home and the analytics identity key', () => {
   assert.equal(activityUserKey(kv), '2:42');
   kv.setItem('sso_user', JSON.stringify({ id: '42' }));
   assert.equal(activityUserKey(kv), '1:42');
+});
+
+test('following the Amashuri session: the sid of a Tendo session is the one in the MIS token it carries', () => {
+  const kv = new Mem();
+  assert.equal(sidOfSession(kv), null); // signed out
+  kv.setItem('sso_token', token({ id: '7', tid: 1, misToken: token({ userId: 7, sid: 'adminSid0001' }) }));
+  assert.equal(sidOfSession(kv), 'adminSid0001');
+  kv.setItem('sso_token', token({ id: '7', tid: 1, sid: 'ownSid000001', misToken: token({ sid: 'adminSid0001' }) }));
+  assert.equal(sidOfSession(kv), 'ownSid000001');
+  kv.setItem('sso_token', token({ id: '7', tid: 1, misToken: token({ userId: 7 }) })); // an older MIS token
+  assert.equal(sidOfSession(kv), null);
+  kv.setItem('sso_token', token({ id: '7', tid: 1, misToken: token({ sid: 'x' }) }));
+  assert.equal(sidOfSession(kv), null);
+  kv.setItem('sso_token', 'not-a-token');
+  assert.equal(sidOfSession(kv), null);
+});
+
+test('following the Amashuri session: only another sid, with both known, re-signs in instead of signing out', () => {
+  // An administrator started "Sign in as this user": the cookie names the acting session.
+  assert.equal(sessionReplaced('actingSid002', 'adminSid0001'), true);
+  // The same browser session ended (a real sign-out elsewhere, an expiry): the sign-in page.
+  assert.equal(sessionReplaced('adminSid0001', 'adminSid0001'), false);
+  // Signed out of Amashuri in this browser: no cookie.
+  assert.equal(sessionReplaced(null, 'adminSid0001'), false);
+  // A session that never knew its sid is not guessed at.
+  assert.equal(sessionReplaced('actingSid002', null), false);
 });

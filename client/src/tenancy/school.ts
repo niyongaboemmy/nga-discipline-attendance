@@ -71,6 +71,49 @@ export function tidOfToken(token: string | null | undefined): number | null {
   }
 }
 
+const claimsOf = (token: unknown): Record<string, unknown> | null => {
+  if (typeof token !== 'string') return null;
+  try {
+    const part = token.split('.')[1];
+    if (!part) return null;
+    const json = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '=')));
+    return json && typeof json === 'object' ? json : null;
+  } catch {
+    return null;
+  }
+};
+
+const SID_RE = /^[A-Za-z0-9_-]{8,32}$/;
+
+/**
+ * The Amashuri browser session (`sid`) the stored Tendo session was built
+ * from: the `sid` of the MIS token the session token carries. Null when signed
+ * out or when that token names none (an older session).
+ */
+export function sidOfSession(kv: KV): string | null {
+  let token: string | null;
+  try {
+    token = kv.getItem('sso_token');
+  } catch {
+    return null;
+  }
+  const own = claimsOf(token);
+  const sid = own?.sid ?? claimsOf(own?.misToken)?.sid;
+  return typeof sid === 'string' && SID_RE.test(sid) ? sid : null;
+}
+
+/**
+ * Following the Amashuri session: when this session was refused (401) and the
+ * `nga_school` cookie names another browser session than the one it was built
+ * from, the person did not sign out -- the browser has a newer Amashuri session
+ * (they signed in again, or an administrator started or left "Sign in as this
+ * user"). Tendo then signs in again by itself. Only when both are known: no
+ * cookie means signed out, and that keeps showing the sign-in page.
+ */
+export function sessionReplaced(cookieSid: string | null, ownSid: string | null): boolean {
+  return !!cookieSid && !!ownSid && cookieSid !== ownSid;
+}
+
 /**
  * The guard's decision (A.1 table): `switch` only when both a session and the
  * cookie exist and name different schools. No cookie = nothing to do (the
