@@ -2,18 +2,15 @@ import React, { useState, useEffect, useRef } from "react";
 import { NavLink } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import { AcademicPeriodSwitcher } from "./AcademicPeriodSwitcher";
-import { SystemsMenu } from "./SystemsMenu";
+import { AppsSwitcher } from "./AppsSwitcher";
 import { NavSearch } from "./NavSearch";
 import { NotificationCenter } from "./NotificationCenter";
-import { getSystems } from "../../api/systems";
 import { UserAvatar } from "../common/UserAvatar";
-import type { System } from "../../api/systems";
 import {
   Sun,
   Moon,
   Menu,
   LogOut,
-  LayoutGrid,
   Settings as SettingsIcon,
   School,
 } from "lucide-react";
@@ -27,13 +24,8 @@ interface NavbarProps {
  *  drawer. Primary navigation itself lives in Sidebar, not here. */
 export const Navbar: React.FC<NavbarProps> = ({ onOpenMobileMenu }) => {
   const { user, theme, toggleTheme, logout, school, schools, switchSchool } = useAuth();
-  const [systems, setSystems] = useState<System[]>([]);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const barRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    getSystems().then(setSystems).catch(() => setSystems([]));
-  }, []);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -61,27 +53,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenMobileMenu }) => {
           </button>
         )}
 
-        {/* Apps waffle (cross-app switcher) */}
-        <div style={{ position: "relative" }}>
-          <button
-            className="icon-btn"
-            onClick={() => toggle("apps")}
-            aria-label="Switch apps"
-            title="Apps"
-          >
-            <LayoutGrid size={19} />
-          </button>
-          <SystemsMenu
-            isOpen={openMenu === "apps"}
-            onClose={() => setOpenMenu(null)}
-            systems={systems}
-          />
-        </div>
-
-        <NavLink to="/welcome" className="topnav-brand">
-          <img src="/icon.png" alt="Tendo logo" />
-          <span className="wordmark">Tendo</span>
-        </NavLink>
+        <AppsSwitcher />
 
         {/* The school this session belongs to (MIS /tenant/branding). */}
         {school?.name && (
