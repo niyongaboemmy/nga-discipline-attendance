@@ -7,7 +7,7 @@
 import { getDeviceId } from '../activity';
 import { readCacheForSession, writeCacheForToken } from '../offline/outbox';
 import { RESIGN_CODES, clearSessionSlot } from '../tenancy/school.ts';
-import { cookieSaysOtherSchool, restartSignIn } from '../tenancy/switch';
+import { SESSION_REPLACED, cookieSaysOtherSchool, cookieSaysOtherSession, restartSignIn } from '../tenancy/switch';
 
 export class ApiError extends Error {
   status: number;
@@ -99,6 +99,10 @@ async function request<T>(path: string, init: RequestInit = {}, opts: RequestOpt
     // school (TENANT_SWITCHING_PLAN.md §4.5), not a sign-out.
     if ((body?.code && RESIGN_CODES.has(body.code)) || cookieSaysOtherSchool()) {
       restartSignIn(body?.code || 'school-cookie');
+    } else if (cookieSaysOtherSession()) {
+      // The session ended but the browser has a newer Amashuri session (signed
+      // in again there, or "Sign in as this user" started or left): follow it.
+      restartSignIn(SESSION_REPLACED);
     } else {
       clearSessionSlot(localStorage);
       window.location.href = '/';

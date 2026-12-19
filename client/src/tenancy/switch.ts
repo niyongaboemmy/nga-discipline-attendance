@@ -1,7 +1,8 @@
 import { pauseOutbox } from '../offline/pause';
 import { startMisSignIn } from '../utils/ssoStart';
 import {
-  allowSwitchAttempt, clearSessionSlot, guardDecision, parseSchoolCookie, sessionTid, switchAttemptsExhausted,
+  allowSwitchAttempt, clearSessionSlot, guardDecision, parseSchoolCookie, sessionReplaced, sessionTid, sidOfSession,
+  switchAttemptsExhausted,
 } from './school.ts';
 
 /**
@@ -13,6 +14,14 @@ import {
 
 /** AuthContext shows the overlay on this event. */
 export const SCHOOL_SWITCH_EVENT = 'tendo:school-switch';
+
+/** restartSignIn reason when the browser has a newer Amashuri session (not another school). */
+export const SESSION_REPLACED = 'session-replaced';
+
+/** What the overlay says while the page leaves for the MIS sign-in. */
+export function overlayLabel(reason: string | null | undefined): string {
+  return reason === SESSION_REPLACED ? 'Signing you in…' : 'Switching to your other school…';
+}
 
 let underway = false;
 
@@ -50,6 +59,18 @@ export function cookieSaysOtherSchool(): boolean {
   try {
     const c = parseSchoolCookie(document.cookie);
     return guardDecision(c?.tid ?? null, sessionTid(localStorage)) === 'switch';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Does the browser hold another Amashuri session than the one this session
+ * came from? (used when a request is refused: sign in again, not a sign-out)
+ */
+export function cookieSaysOtherSession(): boolean {
+  try {
+    return sessionReplaced(parseSchoolCookie(document.cookie)?.sid ?? null, sidOfSession(localStorage));
   } catch {
     return false;
   }

@@ -6,7 +6,9 @@ import {
   RESIGN_CODES, misHomeOf, rememberBranding, storageChange, switchSchoolUrl, type SchoolBranding,
 } from '../tenancy/school.ts';
 import { preloadLetterhead, resetLetterhead } from '../utils/documentLetterhead.ts';
-import { SCHOOL_SWITCH_EVENT, checkSchool, restartSignIn } from '../tenancy/switch';
+import {
+  SCHOOL_SWITCH_EVENT, SESSION_REPLACED, checkSchool, cookieSaysOtherSession, overlayLabel, restartSignIn,
+} from '../tenancy/switch';
 import { endActivity } from '../activity';
 import { withPolledAvatar, type MisAvatar } from '../utils/avatar';
 
@@ -81,6 +83,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState<boolean>(true);
   const [theme, setTheme] = useState<'light' | 'dark'>('dark');
   const [switching, setSwitching] = useState(false);
+  const [switchLabel, setSwitchLabel] = useState(() => overlayLabel(null));
   const [school, setSchool] = useState<SchoolBranding | null>(null);
   const [schools, setSchools] = useState<MySchool[]>([]);
 
@@ -153,7 +156,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             restartSignIn(b.code);
             return;
           }
-          if (res.status === 401) logout();
+          if (res.status === 401) {
+            // Signed out of Amashuri -> signed out here. A newer Amashuri session in
+            // this browser (signed in again, or "Sign in as this user") -> follow it.
+            if (cookieSaysOtherSession()) restartSignIn(SESSION_REPLACED);
+            else logout();
+          }
           return;
         }
         // The poll carries the current NGA profile picture, so one changed in MIS
@@ -225,7 +233,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // (the poll above throttles to once per 5 s), and the overlay follows any
   // re-sign-in started elsewhere in the app (e.g. a TENANT_MISMATCH answer).
   useEffect(() => {
-    const onSwitch = () => setSwitching(true);
+    const onSwitch = (e: Event) => {
+      setSwitchLabel(overlayLabel((e as CustomEvent<{ reason?: string }>).detail?.reason));
+      setSwitching(true);
+    };
     window.addEventListener(SCHOOL_SWITCH_EVENT, onSwitch);
     return () => window.removeEventListener(SCHOOL_SWITCH_EVENT, onSwitch);
   }, []);
@@ -395,7 +406,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             background: 'var(--bg-page-solid, #0b1220)', color: 'var(--text-primary, #fff)', fontSize: 16, fontWeight: 600,
           }}
         >
-          Switching to your other school…
+          {switchLabel}
         </div>
       )}
     </AuthContext.Provider>
