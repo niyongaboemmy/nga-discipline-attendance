@@ -18,6 +18,7 @@ router.get('/me', async (req: any, res: Response) => {
   return res.json({
     success: true,
     data: {
+      role: authReq.user?.role ?? 'unassigned',
       roleId: authReq.user?.roleId ?? null,
       roleName: authReq.user?.roleName ?? null,
       roleLevel: authReq.user?.roleLevel ?? null,

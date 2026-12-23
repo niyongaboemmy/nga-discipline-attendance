@@ -206,7 +206,7 @@ async function attachUser(req: Request, next: NextFunction, token: string, entry
     return next();
   }
 
-  const resolved = (await resolvePermissions(id)) ?? { permissions: new Set<string>() };
+  const resolved = (await resolvePermissions(id)) ?? { role: user.role as Role, permissions: new Set<string>() };
   // Once per verification, not per request (it may call MIS /users/me).
   entry.period ??= await resolveCurrentAcademicPeriod(token);
   const { academicYearId, academicTermId } = entry.period;

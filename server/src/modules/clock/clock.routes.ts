@@ -3,7 +3,8 @@ import { config } from '../../config.js';
 import { ensureTenantDb, getDb, tenantDbExists } from '../../database.js';
 import { gateTenant, runWithTenant, tenantRegistry, type TenantCtx } from '../../tenancy/index.js';
 import { schoolDateString } from '../../shared/schoolTime.js';
-import { resolveAndPersistUser, resolveMisRole, schoolBranding } from '../../routes/sso.js';
+import { resolveAndPersistUser, schoolBranding } from '../../routes/sso.js';
+import { isBootstrapAdmin, resolveMisRole } from '../../services/roleSync.js';
 import { resolvePermissions } from '../../middleware/auth.js';
 import { domainAllowed, GoogleTokenError, verifyGoogleCredential } from './google.js';
 import { IdentityUnavailable, resolveStaffIdentity } from './identity.js';
@@ -286,7 +287,9 @@ router.post('/register', async (req: Request, res: Response) => {
 
     // Keep the local account in step, exactly like an SSO sign-in does.
     const id = String(person.user_id);
-    const role = await resolveAndPersistUser(id, person.name, person.email || google.email, resolveMisRole({ role: person.user_type }, person.permissions));
+    const email = person.email || google.email;
+    const force = isBootstrapAdmin(person.name, email);
+    const role = await resolveAndPersistUser(id, person.name, email, force ? 'admin' : resolveMisRole({ role: person.roles.length ? person.roles.join(' ') : person.user_type }, person.permissions), { force });
     await db.run(`UPDATE users SET status = 'active' WHERE id = ?`, id).catch(() => undefined);
     const perms = await resolvePermissions(id);
     const canClock = perms?.permissions.has('STAFF_ATTENDANCE_CLOCK') || (role === 'unassigned' && rules.allowUnassignedStaff);

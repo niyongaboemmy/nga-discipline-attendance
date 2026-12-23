@@ -228,7 +228,7 @@ router.put('/users/:id/role', authorizePermission('USERS_MANAGE'), async (req: a
     }
 
     await db.run(
-      'UPDATE users SET role = ?, role_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      "UPDATE users SET role = ?, role_id = ?, role_source = 'manual', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       newRoleLevel, roleId, id
     );
     const updated = await db.get('SELECT id, name, email, role, role_id, status, source, last_login FROM users WHERE id = ?', id);

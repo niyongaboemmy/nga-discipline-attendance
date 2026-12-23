@@ -15,6 +15,9 @@ import { noteAiRoutesVersion } from '../services/myAiGateway.js';
 import { recheckMisStatus, recordMisStatus } from '../services/activeStudents.js';
 import { revokeSessions } from '../auth/revocation.js';
 import { noteFallback } from '../tenancy/fallbacks.js';
+import {
+  applyMisRole, fetchMisProfile, isBootstrapAdmin, nextRole, resolveMisRole, roleOfMisProfile, syncOpenSessionRole, systemRoleIdFor,
+} from '../services/roleSync.js';
 
 const router = Router();
 
@@ -27,17 +30,6 @@ export function misAvatarOf(data: any): MisAvatar | null {
   const ok = (u: unknown) => typeof u === 'string' && /^https?:\/\//.test(u);
   if (!a || !ok(a.sm) || !ok(a.md) || !ok(a.lg)) return null;
   return { version: Number(a.version) || 0, sm: a.sm, md: a.md, lg: a.lg };
-}
-
-const levelForRole: Record<string, string> = { student: 'STUDENT', teacher: 'TEACHER', admin: 'ADMIN' };
-
-/** Look up the id of the seeded system role matching a legacy role string's level. */
-async function systemRoleIdFor(role: Role): Promise<number | null> {
-  const level = levelForRole[role];
-  if (!level) return null; // 'unassigned' has no role_id
-  const db = getDb();
-  const row = await db.get('SELECT id FROM roles WHERE level = ? AND is_system = 1', level);
-  return row?.id ?? null;
 }
 
 /** The local RBAC permission-key set for a user, straight from the DB — used to
@@ -56,49 +48,32 @@ async function fetchRolePermissions(userId: string): Promise<string[]> {
 }
 
 /**
- * Resolve a user's effective role and persist the identity.
- * Precedence: an admin-assigned role in our DB ALWAYS wins; otherwise we use the
- * role detected from the MIS payload; if neither yields a role the user is
- * 'unassigned' (never silently treated as a teacher).
+ * Persist a signing-in identity and settle its role: a role an administrator
+ * chose in Tendo stays; any other role follows Amashuri, up and down (the
+ * rules are nextRole in services/roleSync.ts).
  *
- * `role_id` (the RBAC permission-set link) is only touched when the legacy
- * role actually changes here — if an admin has assigned this user a *custom*
- * role at the same level, a login must not silently reset it back to the
- * plain system role.
+ * `role_id` (the RBAC permission-set link) is only touched when the role
+ * itself changes, so a custom role at the same level is never reset.
  */
 export async function resolveAndPersistUser(
   id: string,
   name: string,
   email: string,
   computedRole: Role,
-  forceRole = false
+  opts: { force?: boolean; complete?: boolean } = {}
 ): Promise<Role> {
   const db = getDb();
-  const existing = await db.get('SELECT role FROM users WHERE id = ?', id);
+  const existing = await db.get('SELECT role, role_source FROM users WHERE id = ?', id);
 
   if (existing) {
-    // A bootstrap admin always wins (prevents accidental lockout); otherwise an
-    // admin-assigned role is sticky and only 'unassigned' is recomputed from MIS.
-    const finalRole: Role = forceRole
-      ? computedRole
-      : existing.role !== 'unassigned' ? existing.role : computedRole;
-
-    if (finalRole !== existing.role) {
-      const roleId = await systemRoleIdFor(finalRole);
-      await db.run(
-        `UPDATE users
-           SET name = ?, email = COALESCE(?, email), role = ?, role_id = ?, status = CASE WHEN school_member = 0 THEN 'active' ELSE status END, school_member = 1, last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`,
-        name, email || null, finalRole, roleId, id
-      );
-    } else {
-      await db.run(
-        `UPDATE users
-           SET name = ?, email = COALESCE(?, email), status = CASE WHEN school_member = 0 THEN 'active' ELSE status END, school_member = 1, last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`,
-        name, email || null, id
-      );
-    }
+    await db.run(
+      `UPDATE users
+         SET name = ?, email = COALESCE(?, email), status = CASE WHEN school_member = 0 THEN 'active' ELSE status END, school_member = 1, last_login = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      name, email || null, id
+    );
+    const finalRole = nextRole(existing, computedRole, opts);
+    await applyMisRole(id, existing.role, finalRole);
     return finalRole;
   }
 
@@ -109,75 +84,6 @@ export async function resolveAndPersistUser(
     id, name, email || null, computedRole, roleId
   );
   return computedRole;
-}
-
-/**
- * Derive a role from the MIS permission set. The NGA Central MIS is
- * permission-based (no explicit role field), so we infer the role the same way
- * sibling systems do: from what the user is allowed to do.
- *
- * Precedence is most-privileged-first — a user who can manage the institution is
- * an admin even if they also hold teaching/viewing permissions; a user who can
- * mark attendance or log discipline is a teacher even if they can also view; a
- * user who can only view their own records is a student.
- */
-function roleFromPermissions(permissions: unknown): Role {
-  const perms = (Array.isArray(permissions) ? permissions : [])
-    .map((p) => String(p).toUpperCase());
-  const has = (...keywords: string[]) =>
-    perms.some((p) => keywords.some((k) => p.includes(k)));
-
-  // Institution-level administration.
-  if (has('MANAGE_USER', 'MANAGE_ROLE', 'MANAGE_STAFF', 'MANAGE_SYSTEM', 'MANAGE_SCHOOL', 'ADMIN'))
-    return 'admin';
-
-  // Staff/teacher capabilities — anything beyond read-only self-service.
-  if (has('MARK_ATTENDANCE', 'TAKE_ATTENDANCE', 'MANAGE_ATTENDANCE',
-          'MANAGE_DISCIPLINE', 'LOG_INCIDENT', 'MANAGE_LESSON', 'CREATE_LESSON',
-          'MANAGE_RESULT', 'ENTER_RESULT', 'GRADE', 'MANAGE_CLASS',
-          'MANAGE_STUDENT', 'TEACHER', 'STAFF'))
-    return 'teacher';
-
-  // Student / self-service signals.
-  if (has('STUDENT', 'VIEW_RESULTS', 'VIEW_ATTENDANCE', 'VIEW_STUDENT_CALENDAR', 'VIEW_LESSON'))
-    return 'student';
-
-  // Nothing recognizable — must be assigned by an administrator.
-  return 'unassigned';
-}
-
-/** Fallback role detection from an explicit role field, if a MIS ever sends one. */
-function detectRoleFromMis(misUser: any): Role {
-  const roleFields = [
-    misUser?.role, misUser?.role_name, misUser?.type, misUser?.user_type,
-    misUser?.role?.name, misUser?.role?.role_name, misUser?.role?.code,
-    misUser?.role_code, misUser?.user_role,
-  ];
-  const roleString = roleFields
-    .map((f) => (!f ? '' : typeof f === 'object' ? JSON.stringify(f) : String(f)))
-    .join(' ')
-    .toLowerCase();
-
-  if (roleString.includes('admin') || roleString.includes('administrator')) return 'admin';
-  if (
-    roleString.includes('teacher') || roleString.includes('instructor') ||
-    roleString.includes('faculty') || roleString.includes('tutor') ||
-    roleString.includes('staff')
-  ) return 'teacher';
-  if (
-    roleString.includes('student') || roleString.includes('learner') ||
-    roleString.includes('pupil')
-  ) return 'student';
-
-  return 'unassigned';
-}
-
-/** Resolve a role for a freshly authenticated MIS user: permissions first, then
- *  any explicit role field as a fallback. */
-export function resolveMisRole(misUser: any, permissions: unknown): Role {
-  const fromPerms = roleFromPermissions(permissions);
-  if (fromPerms !== 'unassigned') return fromPerms;
-  return detectRoleFromMis(misUser);
 }
 
 /**
@@ -215,12 +121,20 @@ async function completeExchange(res: Response, result: any, tenant: TenantCtx) {
 
   // Bootstrap admins (config allowlist) outrank MIS permissions and are forced
   // so the app owner can never be locked out of administration.
-  const isBootstrapAdmin =
-    config.adminUsernames.includes(String(misUser.username || name).toLowerCase()) ||
-    config.adminEmails.includes(String(email).toLowerCase());
-  const computedRole: Role = isBootstrapAdmin ? 'admin' : resolveMisRole(misUser, permissions);
+  const force = isBootstrapAdmin(misUser.username || name, email);
+  let computedRole: Role = force ? 'admin' : resolveMisRole(misUser, permissions);
+  let complete = false;
+  if (computedRole === 'unassigned') {
+    // The sign-in answer lists permissions only. When they say nothing, the
+    // role names in /users/me do (e.g. STAFF, which holds no MIS permission).
+    const fromProfile = roleOfMisProfile(await fetchMisProfile(misToken));
+    if (fromProfile !== null) {
+      computedRole = fromProfile;
+      complete = true;
+    }
+  }
 
-  const role = await resolveAndPersistUser(id, name, email, computedRole, isBootstrapAdmin);
+  const role = await resolveAndPersistUser(id, name, email, computedRole, { force, complete });
   // Keep the local copy of the MIS account status current (active users
   // only, ACTIVE_USERS_CONTRACTS.md). Only when the MIS sends one.
   await recordMisStatus(getDb(), id, misUser.status ?? misUser.user_status);
@@ -380,12 +294,14 @@ router.get('/verify-mis', authMiddleware, async (req: Request, res: Response) =>
     // drops their cached snapshot so the next access check re-fetches it.
     let avatar: MisAvatar | null | undefined;
     let currentTid: number | null = null;
+    let accessVersion: unknown;
     try {
       const body = (await response.json()) as any;
       // The school the MIS browser session is in now (TENANT_SWITCHING_PLAN.md
       // §4.2 backstop): another school than this session's means a switch.
       currentTid = parseTid(body?.data?.currentTid);
-      noteAccessVersion(misUserIdOf((req as AuthenticatedRequest).user), body?.data?.access_version);
+      accessVersion = body?.data?.access_version;
+      noteAccessVersion(misUserIdOf((req as AuthenticatedRequest).user), accessVersion);
       // Same for the school's AI policy: a new ai_policy_v drops the cached copy.
       noteAiPolicyVersion(body?.data?.ai_policy_v);
       // My AI: a new ai_routes_v (or ai_policy_v) drops this person's cached route map.
@@ -403,6 +319,9 @@ router.get('/verify-mis', authMiddleware, async (req: Request, res: Response) =>
         message: 'You switched school in NGA MIS. Signing you in to that school.',
       });
     }
+    // A role changed in Amashuri reaches this open session here; the client reads
+    // the result from /api/roles-permissions/me right after this answer.
+    await syncOpenSessionRole((req as AuthenticatedRequest).user!, accessVersion);
     // The current profile picture rides along, so one changed in MIS (or another
     // NGA app) reaches this app's navbar within a minute. Omitted when MIS is silent.
     return res.json(avatar === undefined ? { success: true } : { success: true, avatar });
