@@ -126,8 +126,9 @@ async function continueAuth(req: Request, res: Response, next: NextFunction, dec
     });
   }
 
-  const { roleId, roleName, roleLevel, permissions } = resolved;
-  (req as AuthenticatedRequest).user = { ...decoded, tid: tenant.tid, roleId, roleName, roleLevel, permissions };
+  // The role comes from the database, not the token: it may have changed since sign-in.
+  const { role, roleId, roleName, roleLevel, permissions } = resolved;
+  (req as AuthenticatedRequest).user = { ...decoded, role, tid: tenant.tid, roleId, roleName, roleLevel, permissions };
   next();
 }
 
@@ -138,9 +139,9 @@ async function continueAuth(req: Request, res: Response, next: NextFunction, dec
  *  who gets an empty set and the usual 403s. */
 export async function resolvePermissions(
   userId: string
-): Promise<{ roleId?: number; roleName?: string; roleLevel?: RoleLevel; permissions: Set<string> } | null> {
+): Promise<{ role: Role; roleId?: number; roleName?: string; roleLevel?: RoleLevel; permissions: Set<string> } | null> {
   const db = getDb();
-  const user = await db.get(`SELECT role_id FROM users WHERE id = ?`, userId);
+  const user = await db.get(`SELECT role, role_id FROM users WHERE id = ?`, userId);
   if (!user) return null;
 
   const row = await db.get(
@@ -152,13 +153,14 @@ export async function resolvePermissions(
   // User exists but has no role assigned yet (role_id NULL) — they're
   // 'unassigned' and legitimately hold no permissions until an admin
   // grants a role, so this stays a 403 rather than a forced sign-out.
-  if (!row) return { permissions: new Set() };
+  if (!row) return { role: user.role, permissions: new Set() };
 
   const perms = await db.all(
     `SELECT p.key FROM role_permissions rp JOIN permissions p ON p.id = rp.permission_id WHERE rp.role_id = ?`,
     row.roleId
   );
   return {
+    role: user.role,
     roleId: row.roleId,
     roleName: row.roleName,
     roleLevel: row.roleLevel,

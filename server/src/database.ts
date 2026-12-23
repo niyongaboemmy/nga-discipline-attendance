@@ -367,6 +367,7 @@ export async function migrateTenantDb(db: Database, { tid, isPrimary }: { tid: n
 
   await seedRbac(db);
   await backfillUserRoleIds(db);
+  await migrateRoleSource(db);
 
   await migrateAcademicPeriodCache(db);
   await migrateRosterCache(db);
@@ -446,6 +447,25 @@ async function grantPermissionToRole(db: Database, roleId: number, permissionKey
   if (perm) {
     await db.run(`INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)`, roleId, perm.id);
   }
+}
+
+/**
+ * Who decides a person's role: 'mis' (it follows Amashuri) or 'manual' (an
+ * administrator chose it here; see services/roleSync.ts). When the column is
+ * first added, everyone whose role was ever assigned by hand (audit log), or
+ * who holds a custom role, is marked 'manual' so those choices are kept.
+ */
+async function migrateRoleSource(db: Database) {
+  const cols = await db.all(`PRAGMA table_info(users)`);
+  if (cols.some((c: any) => c.name === 'role_source')) return;
+  await db.exec(`
+    BEGIN;
+    ALTER TABLE users ADD COLUMN role_source TEXT NOT NULL DEFAULT 'mis';
+    UPDATE users SET role_source = 'manual'
+     WHERE id IN (SELECT entity_id FROM audit_log WHERE action = 'role.assign' AND entity_id IS NOT NULL)
+        OR role_id IN (SELECT id FROM roles WHERE is_system = 0);
+    COMMIT;
+  `);
 }
 
 /** Backfill role_id for users created before RBAC existed, matching their

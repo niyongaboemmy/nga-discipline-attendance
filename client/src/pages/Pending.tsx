@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth, homeRouteForRole, type Role } from '../context/AuthContext';
 import { apiGet, ApiError } from '../api/client';
@@ -17,10 +17,18 @@ export const Pending: React.FC = () => {
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  // A role that arrives while this page is open (the session poll) opens the app by itself.
+  const role = user?.role;
+  useEffect(() => {
+    if (role && role !== 'unassigned') navigate(homeRouteForRole(role), { replace: true });
+  }, [role, navigate]);
+
   const checkAgain = async () => {
     setChecking(true);
     setMessage(null);
     try {
+      // First let the server pick up a role just given in Amashuri.
+      await apiGet('/api/sso/verify-mis').catch(() => undefined);
       const res = await apiGet<{ roleLevel: 'STUDENT' | 'TEACHER' | 'ADMIN' | null; permissionKeys: string[] }>('/api/roles-permissions/me');
       const roleLevel = res.data?.roleLevel;
       const newRole = roleLevel ? ROLE_LEVEL_TO_ROLE[roleLevel] : undefined;

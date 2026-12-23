@@ -13,6 +13,9 @@ import { endActivity } from '../activity';
 import { withPolledAvatar, type MisAvatar } from '../utils/avatar';
 
 export type Role = 'teacher' | 'admin' | 'student' | 'unassigned';
+const ROLES: Role[] = ['teacher', 'admin', 'student', 'unassigned'];
+
+const sameKeys = (a: string[], b: string[]) => a.length === b.length && a.every((k) => b.includes(k));
 
 export interface User {
   id: string;
@@ -143,7 +146,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (!token) return;
 
-    const verifyMisSession = async () => {
+    /** false = this session is over (or moving to another school). */
+    const verifyMisSession = async (): Promise<boolean> => {
       try {
         const res = await fetch('/api/sso/verify-mis', {
           headers: { Authorization: `Bearer ${token}` },
@@ -154,7 +158,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // sign in again into MIS's school, never a sign-out (§4.5).
           if (b?.code && RESIGN_CODES.has(b.code)) {
             restartSignIn(b.code);
-            return;
+            return false;
           }
           if (res.status === 401) {
             // Signed out of Amashuri -> signed out here. A newer Amashuri session in
@@ -162,7 +166,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (cookieSaysOtherSession()) restartSignIn(SESSION_REPLACED);
             else logout();
           }
-          return;
+          return false;
         }
         // The poll carries the current NGA profile picture, so one changed in MIS
         // (or another NGA app) shows up here within a minute.
@@ -179,6 +183,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Network hiccup — don't force-logout over a transient failure,
         // the next poll will settle it either way.
       }
+      return true;
     };
 
     // Role permissions are cached at sign-in, but the server resolves them
@@ -194,8 +199,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!res.ok) return;
         const body = await res.json();
         const keys = body?.data?.permissionKeys;
+        // The role decides the menus and pages; a change shows without signing in again.
+        const role = body?.data?.role as Role | undefined;
+        if (role && ROLES.includes(role)) {
+          setUser((prev) => {
+            if (!prev || prev.role === role) return prev;
+            const next = { ...prev, role };
+            localStorage.setItem('sso_user', JSON.stringify(next));
+            return next;
+          });
+        }
         if (Array.isArray(keys)) {
-          setRolePermissions(keys);
+          // Same keys -> same array, so the poll does not re-render the app every minute.
+          setRolePermissions((prev) => (sameKeys(prev, keys) ? prev : keys));
           localStorage.setItem('sso_role_permissions', JSON.stringify(keys));
         }
       } catch {
@@ -211,8 +227,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       lastCheck = Date.now();
       // School guard: the nga_school cookie names another school -> re-sign in.
       if (checkSchool()) return;
-      void verifyMisSession();
-      void syncRolePermissions();
+      // In this order: the session check is what picks up a role changed in
+      // Amashuri, so the role read after it is already the new one.
+      void verifyMisSession().then((alive) => (alive ? syncRolePermissions() : undefined));
     };
     const onVisible = () => {
       if (document.visibilityState === 'visible') checkSoon();
