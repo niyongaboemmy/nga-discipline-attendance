@@ -1,108 +1,245 @@
 name: Deploy nga-discipline-attendance to EC2
 
+# Fast deploys. The GitHub runner builds (in parallel, only what changed); the
+# host only swaps prebuilt folders in, health-checks and rolls back by itself
+# (deploy/fastdeploy.sh). The host no longer runs npm builds: they ran the
+# shared 4 GB box out of memory and took most of the old deploy time.
+#
+# Actions tab -> "Run workflow":
+#   deploy    the same as a push to main
+#   hotfix    urgent: ships without waiting for the client type check (it
+#             still runs, in its own job, and goes red if it fails)
+#   rollback  back to the release before the live one (or to `release`), in
+#             seconds: nothing is rebuilt
+#   status    the live release and the ones kept on the host
 on:
   push:
     branches: [main]
-  workflow_dispatch: {}
+  pull_request:
+    paths: ['.github/workflows/deploy.yml', 'deploy/**']
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [deploy, hotfix, rollback, status]
+        default: deploy
+      release:
+        description: 'rollback only: the commit (7+ characters) to go back to. Empty = the release before the live one.'
+        type: string
+        default: ''
+      rebuild_all:
+        description: 'deploy/hotfix: rebuild every part, not only what changed'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  APP_ROOT: /opt/apps/nga-discipline-attendance
 
 jobs:
-  deploy:
+  # Which parts changed since the release that is live on the host.
+  plan:
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy' || inputs.action == 'hotfix'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.plan.outputs.list }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.0.3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read the live release
+        id: live
+        if: github.event_name != 'pull_request'
         env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          live="$(ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" "cat $APP_ROOT/.releases/current 2>/dev/null || true")"
+          echo "live=$live" >> "$GITHUB_OUTPUT"
+          echo "Live release: ${live:-none yet}"
+      - name: Choose what to build
+        id: plan
+        env:
+          LIVE: ${{ steps.live.outputs.live }}
+          REBUILD_ALL: ${{ inputs.rebuild_all }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$REBUILD_ALL" = true ] || [ -z "$LIVE" ]; then
+            list="$(bash deploy/fastdeploy.sh components)"
+          else
+            list="$(FASTDEPLOY_GIT="$PWD" bash deploy/fastdeploy.sh changed "$LIVE" "$GITHUB_SHA")"
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -cn --arg l "$list" '$l | split(" ") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+          echo "### Building: ${list:-nothing (no deployed part changed)}" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.list != ''
+    name: build ${{ matrix.component }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        component: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Restore node_modules
+        id: nm
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.component }}/node_modules
+          key: nm-v1-${{ runner.os }}-node22-${{ matrix.component }}-${{ hashFiles(format('{0}/package-lock.json', matrix.component)) }}
+      - name: Install
+        if: steps.nm.outputs.cache-hit != 'true'
+        run: bash deploy/build.sh install ${{ matrix.component }}
+      - name: Build
+        env:
+          SKIP_TYPECHECK: ${{ inputs.action == 'hotfix' }}
+        run: bash deploy/build.sh build ${{ matrix.component }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.component }}
+          path: ${{ matrix.component }}/dist
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 3
+          compression-level: 1
+
+  # A hotfix does not wait for this; it still runs and goes red on a failure.
+  typecheck:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'hotfix' && contains(needs.plan.outputs.list, 'client')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        id: nm
+        with:
+          path: client/node_modules
+          key: nm-v1-${{ runner.os }}-node22-client-${{ hashFiles('client/package-lock.json') }}
+      - if: steps.nm.outputs.cache-hit != 'true'
+        run: bash deploy/build.sh install client
+      - run: bash deploy/build.sh typecheck client
+
+  # The deploy script's own tests, on a pull request that changes it.
+  test-deploy-script:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g pm2@7 --no-audit --no-fund
+      - run: shellcheck -x deploy/fastdeploy.sh deploy/build.sh deploy/test/fastdeploy.test.sh
+      - run: bash deploy/test/fastdeploy.test.sh
+
+  # Only this job holds the lock, so a new push builds while an earlier one is
+  # still deploying. The host refuses a release older than the live one.
+  deploy:
+    needs: [plan, build]
+    # Never from another branch, even by hand: only main's code goes live.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.plan.outputs.list != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-nga-discipline-attendance
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: artifacts
+      - name: Assemble the release bundle
+        env:
+          LIST: ${{ needs.plan.outputs.list }}
           SSO_CLIENT_SECRET: ${{ secrets.SSO_CLIENT_SECRET }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           # The MIS provisions new schools here (tenant management); same value as the MIS.
           TENANCY_PROVISION_SECRET: ${{ secrets.TENANCY_PROVISION_SECRET }}
-          # AI providers, same keys/fallback order as nga_central_mis. This
-          # step rewrites server/.env wholesale, so anything not listed here
-          # is lost on deploy -- these must stay in sync with the secrets.
+          # AI providers, same keys/fallback order as nga_central_mis. The deploy
+          # rewrites server/.env wholesale, so anything not listed here is lost.
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GLM_API_KEY: ${{ secrets.GLM_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          set -euo pipefail
+          for c in $LIST; do
+            mkdir -p "bundle/$c"
+            mv "artifacts/build-$c" "bundle/$c/dist"
+          done
+          mkdir -p bundle/bin
+          cp deploy/fastdeploy.sh deploy/fastdeploy.conf bundle/bin/
+          # Secrets travel inside the bundle over SSH, never on a command line.
+          SECRETS="$(bash -c '. deploy/fastdeploy.conf; echo "${SECRETS:-}"')"
+          if [ -n "$SECRETS" ]; then
+            ( umask 077; for k in $SECRETS; do printf '%s=%q\n' "$k" "${!k}"; done > bundle/secrets.env )
+          fi
+          du -sh bundle/*
+      - name: Upload and release
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          LIST: ${{ needs.plan.outputs.list }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          incoming="$APP_ROOT/.releases/incoming-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rsync -a --rsync-path="mkdir -p '$APP_ROOT/.releases' && rsync" \
+            -e "ssh -i ~/.ssh/deploy_key" bundle/ "$EC2_USER@$EC2_HOST:$incoming/"
+          ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" \
+            "bash '$incoming/bin/fastdeploy.sh' deploy '$GITHUB_SHA' '$incoming' '$LIST'"
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.action == 'rollback' || inputs.action == 'status')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: deploy-nga-discipline-attendance
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          envs: SSO_CLIENT_SECRET,JWT_SECRET,OPENAI_API_KEY,GEMINI_API_KEY,GROQ_API_KEY,GLM_API_KEY,DEEPSEEK_API_KEY,OPENROUTER_API_KEY,TENANCY_PROVISION_SECRET
-          script: |
-            set -e
-            cd /opt/apps/nga-discipline-attendance
-
-            git fetch origin main
-            git reset --hard origin/main
-
-            # DATABASE_PATH deliberately points OUTSIDE this git working
-            # tree. attendance.db used to live at server/data/ *and* be
-            # tracked in git, so the `git reset --hard` above overwrote the
-            # live production database with the repo's dev copy on every
-            # deploy -- wiping real records and logging everyone out (their
-            # session's user row vanished, so every request 403'd). The file
-            # is now gitignored and stored where git can't reach it.
-            cat > server/.env <<EOF
-            PORT=5171
-            NODE_ENV=production
-            NGA_MIS_BASE_URL=https://api.amashuri.com
-            SSO_CLIENT_ID=discipline_attendance
-            SSO_CLIENT_SECRET="${SSO_CLIENT_SECRET}"
-            JWT_SECRET="${JWT_SECRET}"
-            TENANCY_PROVISION_SECRET="${TENANCY_PROVISION_SECRET}"
-            DATABASE_PATH=/opt/apps/tendo-data/attendance.db
-            CORS_ORIGINS=https://tendo.amashuri.com
-            ADMIN_EMAILS=emmanuelniyongabo44@gmail.com
-            # Staff attendance clock (/c/<school>): Google sign-in with the SAME OAuth
-            # client as the MIS (public client id, as in nga_central_mis deploy.yml).
-            GOOGLE_CLIENT_ID=913204130540-5hrfp5ridotig5ebd7ar424vhecq8bab.apps.googleusercontent.com
-
-            OPENAI_API_KEY="${OPENAI_API_KEY}"
-            OPENAI_MODEL=gpt-4o
-            GEMINI_API_KEY="${GEMINI_API_KEY}"
-            GEMINI_MODEL=gemini-2.5-flash
-            GROQ_API_KEY="${GROQ_API_KEY}"
-            GROQ_MODEL=openai/gpt-oss-20b
-            GLM_API_KEY="${GLM_API_KEY}"
-            GLM_MODEL=glm-4.5-flash
-            DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY}"
-            DEEPSEEK_MODEL=deepseek-chat
-            OPENROUTER_API_KEY="${OPENROUTER_API_KEY}"
-            OPENROUTER_MODELS=nvidia/nemotron-3-super-120b-a12b:free,openrouter/free
-            AI_PROVIDER_ORDER=openai,gemini,groq,deepseek,openrouter,glm
-            EOF
-
-            cat > client/.env <<EOF
-            VITE_MIS_LOGIN_URL=https://mis.amashuri.com/login
-            VITE_MIS_HOME_URL=https://mis.amashuri.com
-            VITE_TASKMENTOR_HOME_URL=https://taskmentor.amashuri.com
-            VITE_SSO_CLIENT_ID=discipline_attendance
-            VITE_API_BASE_URL=/api
-            EOF
-
-            # 644, not 600: the SSH deploy user and the user pm2 runs the
-            # process as aren't the same account (see nga-task-mentor's
-            # deploy.yml for the same fix).
-            chmod 644 server/.env client/.env
-
-            cd server
-            npm ci
-            npm run build
-            npm prune --omit=dev
-            cd ..
-
-            cd client
-            npm ci
-            npm run build
-            cd ..
-
-            pm2 restart discipline-attendance --update-env || pm2 start server/dist/index.js --name discipline-attendance --update-env
-            pm2 save
-
-            # Access control v2: publish this app's capability manifest to MIS
-            # (server/src/access/manifest.ts). Idempotent, and NEVER fails the
-            # deploy -- a MIS without access v2, or a network blip, just logs.
-            (cd server && timeout 30 node dist/access/publishCli.js) || echo "WARN: access manifest publish failed (non-fatal)"
-            sudo /usr/sbin/nginx -t && sudo systemctl reload nginx
+          sparse-checkout: deploy
+      - name: ${{ inputs.action == 'rollback' && 'Roll back' || 'Show releases' }}
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          ACTION: ${{ inputs.action }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE" =~ ^[0-9a-f]{0,40}$ ]] || { echo "::error::release must be a commit sha"; exit 1; }
+          mkdir -p ~/.ssh && printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          bin="$APP_ROOT/.releases/bin"
+          rsync -a --rsync-path="mkdir -p '$bin' && rsync" -e "ssh -i ~/.ssh/deploy_key" \
+            deploy/fastdeploy.sh deploy/fastdeploy.conf "$EC2_USER@$EC2_HOST:$bin/"
+          ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" "bash '$bin/fastdeploy.sh' $ACTION $RELEASE"
+          [ "$ACTION" != rollback ] || ssh -i ~/.ssh/deploy_key "$EC2_USER@$EC2_HOST" "bash '$bin/fastdeploy.sh' status" >> "$GITHUB_STEP_SUMMARY"
