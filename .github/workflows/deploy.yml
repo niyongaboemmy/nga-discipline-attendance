@@ -155,7 +155,8 @@ jobs:
   # still deploying. The host refuses a release older than the live one.
   deploy:
     needs: [plan, build]
-    if: github.event_name != 'pull_request' && needs.plan.outputs.list != ''
+    # Never from another branch, even by hand: only main's code goes live.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.plan.outputs.list != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -215,7 +216,7 @@ jobs:
             "bash '$incoming/bin/fastdeploy.sh' deploy '$GITHUB_SHA' '$incoming' '$LIST'"
 
   rollback:
-    if: github.event_name == 'workflow_dispatch' && (inputs.action == 'rollback' || inputs.action == 'status')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.action == 'rollback' || inputs.action == 'status')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
